@@ -341,6 +341,8 @@ void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
         out << "  " << c.dim() << "Compile Time: " << c.reset() << p.compileTime << "\n";
     if (!p.imphash.isEmpty())
         out << "  " << c.dim() << "Imphash:      " << c.reset() << p.imphash << "\n";
+    if (!p.toolchain.isEmpty())
+        out << "  " << c.dim() << "Toolchain:    " << c.reset() << p.toolchain << "\n";
     out << "  " << c.dim() << "Stripped:     " << c.reset() << (p.stripped ? "Yes" : "No") << "\n";
     out << "  " << c.dim() << "Entropy:      " << c.reset()
         << QString::number(p.overallEntropy, 'f', 2) << " / 8.00 [" << entropyBar(p.overallEntropy, 16) << "]\n";

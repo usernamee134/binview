@@ -90,6 +90,9 @@ struct ParsedBinary {
     QString isaLevel;     // ELF x86-64 ISA level (e.g. "x86-64-v1 (baseline)")
     QString compileTime;  // PE TimeDateStamp UTC ISO string
     QString imphash;      // PE import table MD5 hash
+    QString toolchain;    // Producer or packer, e.g. "Go 1.22.3", "Rust 1.98.0",
+                          // "UPX-packed", "GCC 16.2.1". Carries "(likely)" when
+                          // only supporting signals were found, empty when none were.
     bool stripped = false;
     double overallEntropy = 0.0;
 

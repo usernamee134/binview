@@ -53,6 +53,15 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-rich.dylib"), synth::buildSyntheticMachO64Rich(false));
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-be.bin"), synth::buildSyntheticMachO64Rich(true));
     bad += !writeSeed(dir, QStringLiteral("synth-elf32"), synth::buildSyntheticElf32());
+    // Toolchain and packer seeds. A corpus scraped from /usr/bin holds Go and
+    // Rust binaries but no UPX-packed or PyInstaller file at all, and no
+    // mutation is going to invent a 14-byte Go magic or an 8-byte MEI cookie.
+    bad += !writeSeed(dir, QStringLiteral("synth-go"), synth::buildGoElf64());
+    bad += !writeSeed(dir, QStringLiteral("synth-go-stripped"), synth::buildGoElf64("go1.22.3", false));
+    bad += !writeSeed(dir, QStringLiteral("synth-rust-legacy"), synth::buildRustMangledElf64(false));
+    bad += !writeSeed(dir, QStringLiteral("synth-rust-v0"), synth::buildRustMangledElf64(true));
+    bad += !writeSeed(dir, QStringLiteral("synth-upx-packed"), synth::buildUpxPackedElf64());
+    bad += !writeSeed(dir, QStringLiteral("synth-pyinstaller"), synth::buildPyInstallerElf64());
 
     if (bad > 0) {
         std::fprintf(stderr, "    %d seed(s) no longer parse\n", bad);

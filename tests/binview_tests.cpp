@@ -249,6 +249,143 @@ private slots:
         QVERIFY2(unscored > 0, "the entropy budget never kicked in");
     }
 
+    // Helper for the toolchain tests: the first of these paths that exists.
+    static QString firstExisting(const QStringList &paths) {
+        for (const QString &p : paths) {
+            if (QFile::exists(p))
+                return p;
+        }
+        return {};
+    }
+
+    static QString toolchainOf(const QByteArray &bytes, const QString &name) {
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(bytes.constData()),
+            static_cast<size_t>(bytes.size()), name);
+        return p.toolchain;
+    }
+
+    void detectsGoToolchainAndVersion() {
+        // Real sample first: /usr/bin/go is itself a Go binary, with
+        // .go.buildinfo, .gopclntab and .note.go.buildid.
+        const QString real = firstExisting({"/usr/bin/go", "/usr/bin/gofmt"});
+        if (!real.isEmpty()) {
+            QFile f(real);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QByteArray bytes = f.readAll();
+            const QString tc = toolchainOf(bytes, real);
+            QVERIFY2(tc.startsWith("Go 1."), qPrintable(QString("%1 -> '%2'").arg(real, tc)));
+        }
+
+        // Synthetic, so the version decoder is pinned even without Go installed.
+        QCOMPARE(toolchainOf(synth::buildGoElf64("go1.22.3"), "go.elf"), QString("Go 1.22.3"));
+        QCOMPARE(toolchainOf(synth::buildGoElf64("go1.27.3-X:nodwarf5"), "go.elf"),
+                 QString("Go 1.27.3-X:nodwarf5"));
+
+        // Without the buildinfo section only .gopclntab and the build-id note
+        // are left, which is a guess and has to say so.
+        QCOMPARE(toolchainOf(synth::buildGoElf64("go1.22.3", false), "go.elf"), QString("Go (likely)"));
+    }
+
+    void detectsRustToolchain() {
+        // Every Rust binary in /usr/bin here is stripped, so what identifies
+        // them is the rustc banner in .comment corroborated by std's panic
+        // paths in the read-only data prefix.
+        const QString real = firstExisting({"/usr/bin/fd", "/usr/bin/eza", "/usr/bin/bat",
+                                            "/usr/bin/rustc", "/usr/bin/cargo"});
+        if (!real.isEmpty()) {
+            QFile f(real);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QString tc = toolchainOf(f.readAll(), real);
+            QVERIFY2(tc.startsWith("Rust 1."), qPrintable(QString("%1 -> '%2'").arg(real, tc)));
+        }
+
+        // The mangling branches, which no stripped binary can reach.
+        QCOMPARE(toolchainOf(synth::buildRustMangledElf64(false), "rust.elf"), QString("Rust"));
+        QCOMPARE(toolchainOf(synth::buildRustMangledElf64(true), "rust-v0.elf"), QString("Rust"));
+
+        // Strings alone, with no banner and no symbols: a guess, and labelled.
+        QCOMPARE(toolchainOf(synth::buildRodataSignatureBombElf64(256 * 1024, 12, true), "ro.elf"),
+                 QString("Rust (likely)"));
+    }
+
+    void detectsUpxPackedBinaryAndFlagsIt() {
+        const QByteArray upx = synth::buildUpxPackedElf64();
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(upx.constData()), upx.size(), "packed.elf");
+        QCOMPARE(p.toolchain, QString("UPX-packed (UPX 4.24)"));
+
+        // Packing is a triage signal, not just a label, and it belongs at the
+        // top of the list: everything else the triage pass reports about a
+        // packed file follows from it being packed.
+        QVERIFY(!p.findings.isEmpty());
+        QCOMPARE(p.findings.first().title, QString("Packed with UPX"));
+        QCOMPARE(p.findings.first().severity, QString("warn"));
+        QVERIFY(p.findings.first().detail.contains("UPX! magic in the first 64 KiB"));
+        QVERIFY(p.findings.first().detail.contains("UPX! magic in the last 64 KiB"));
+    }
+
+    void detectsPyInstallerBundle() {
+        const QByteArray bundle = synth::buildPyInstallerElf64(true);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(bundle.constData()), bundle.size(), "bundle.elf");
+        QCOMPARE(p.toolchain, QString("PyInstaller (Python)"));
+        QVERIFY(!p.findings.isEmpty());
+        QCOMPARE(p.findings.first().title, QString("PyInstaller self-extracting bundle"));
+
+        // Without the cookie only the pyi- option strings are left.
+        QCOMPARE(toolchainOf(synth::buildPyInstallerElf64(false), "nocookie.elf"),
+                 QString("PyInstaller (likely)"));
+    }
+
+    void doesNotGuessToolchainForPlainBinaries() {
+        // An ordinary C binary must read as its compiler and nothing else. A
+        // detector that calls /usr/bin/ls Rust is worse than no detector.
+        if (QFile::exists("/usr/bin/ls")) {
+            QFile f("/usr/bin/ls");
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QString tc = toolchainOf(f.readAll(), "/usr/bin/ls");
+            QVERIFY2(tc.startsWith("GCC ") || tc.startsWith("Clang "), qPrintable(tc));
+            QVERIFY(!tc.contains("Rust"));
+            QVERIFY(!tc.contains("Go"));
+            QVERIFY(!tc.contains("UPX"));
+        }
+
+        // Nothing to go on at all: the field stays empty rather than guessing.
+        QCOMPARE(toolchainOf(synth::buildSyntheticElf32(), "plain.elf"), QString());
+        QCOMPARE(toolchainOf(synth::buildSyntheticMachO64(), "plain.macho"), QString());
+    }
+
+    void boundsToolchainSignatureScanning() {
+        // 12 sections named .rodata, 256 KiB each, with the Rust markers in the
+        // last of them. The signature scan has one 1 MiB budget for the whole
+        // file, so it reaches four of the twelve and the marker is out of
+        // reach. The same fixture with the marker in the first section is
+        // detected (see detectsRustToolchain), which is what makes this an
+        // assertion about the budget rather than about the fixture.
+        const QByteArray bomb = synth::buildRodataSignatureBombElf64(256 * 1024, 12, false);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(bomb.constData()), bomb.size(), "sigbomb.so");
+        QVERIFY(p.valid);
+        QCOMPARE(p.sections.size(), 14); // SHT_NULL + 12 x .rodata + .shstrtab
+        QVERIFY2(p.toolchain.isEmpty(), qPrintable(QString("scan ran past its budget: '%1'").arg(p.toolchain)));
+    }
+
+    void exportsToolchainInJsonAndReport() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("go.elf");
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(synth::buildGoElf64("go1.22.3"));
+        f.close();
+
+        Backend backend(nullptr, dir.filePath("recent.json"));
+        QVERIFY(backend.openFile(path));
+        QCOMPARE(backend.summary().value("toolchain").toString(), QString("Go 1.22.3"));
+        QCOMPARE(backend.toJsonObject().value("toolchain").toString(), QString("Go 1.22.3"));
+    }
+
     void themeAndTranslatorWork() {
         QTemporaryDir dir;
         Theme fallback(dir.path());

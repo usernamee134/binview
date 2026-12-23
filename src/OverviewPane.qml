@@ -146,6 +146,14 @@ ScrollView {
                         Label { Layout.fillWidth: true; text: root.info.compileTime || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
                     }
 
+                    RowLayout {
+                        visible: (root.info.toolchain || "") !== ""
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { Layout.preferredWidth: 120; text: qsTr("Toolchain"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { Layout.fillWidth: true; text: root.info.toolchain || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                    }
+
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#24242f" }
 
                     // Hashes & Build ID / Imphash (click to copy).
