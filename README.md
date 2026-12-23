@@ -27,13 +27,16 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target f
 | `?` | Toggle shortcut overlay |
 | `Q` | Quit |
 
-## CLI
+## CLI & Desktop Behavior
+
+- **From a terminal**: `binview <file>` prints the full inspection report directly to the terminal (with ANSI colors, mitigations, triage, sections, entropy bars, and symbol/string counts). Pass `--symbols`, `--strings`, `--all`, or `--json` for expanded or machine-readable output.
+- **From the desktop launcher / file manager**: `binview.desktop` runs `binview --gui %f` to open the Qt Quick interface (you can also force GUI from a terminal with `binview --gui [file]` or `binview open [file]`).
 
 ```sh
-binview [file]                         # Launch GUI (optionally opening file)
-binview inspect <file> [--json]        # Inspect headers, mitigations, sections, triage
-binview sections <file>                # List sections with addresses, permissions, entropy
-binview strings <file> [--min N]       # Extract ASCII & UTF-16LE strings
+binview ./chall                        # Full terminal report (default in TTY)
+binview ./chall --all                  # Include full symbols + strings in terminal
+binview ./chall --json                 # Machine-readable JSON report
+binview --gui ./chall                  # Force Qt Quick GUI window from terminal
 ```
 
 ## Build, Test, Install
