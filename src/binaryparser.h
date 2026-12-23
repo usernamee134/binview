@@ -77,7 +77,8 @@ struct ParsedBinary {
     QString sha256;
     QString md5;
 
-    QString format;       // "ELF64", "ELF32", "PE32+", "PE32", "Mach-O 64", "Raw"
+    QString format;       // "ELF64", "ELF32", "PE32+", "PE32", "Mach-O 64", "Mach-O 32",
+                          // "Mach-O 64 Universal", "Mach-O 32 Universal", "Raw"
     QString fileType;     // "PIE Executable", "Shared Object (.so)", "DLL", ...
     QString architecture; // "x86-64", "x86", "ARM64", ...
     QString endianness;   // "Little-Endian" / "Big-Endian"

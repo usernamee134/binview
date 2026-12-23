@@ -1235,12 +1235,56 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         out.mitigations.append({".NET / CLR", "Managed", "info", "Contains CLR Runtime Header (managed assembly)."});
 }
 
-void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBinary &out) {
-    if (size < 32) {
-        out.error = "Truncated Mach-O 64 header";
+// What the four bytes at a Mach-O image's start say about it. The magic is the
+// only place a Mach-O states its word size and its byte order, and both the
+// top-level dispatch and every fat slice have to answer that question before
+// reading one field further, so both go through this.
+struct MachOImageKind {
+    bool valid = false;
+    bool is64 = false;
+    bool littleEndian = false;
+};
+
+MachOImageKind classifyMachOMagic(const uint8_t *data, size_t size, uint64_t offset) {
+    if (offset > size || size - offset < 4)
+        return {};
+    const uint8_t *p = data + offset;
+    // MH_MAGIC_64 is 0xfeedfacf and MH_MAGIC is 0xfeedface, so on disk a
+    // little-endian image starts cf fa ed fe or ce fa ed fe and a big-endian
+    // one fe ed fa cf or fe ed fa ce. Only these four are a Mach-O image:
+    // 0xcafebabe is deliberately absent, which is what makes it impossible for
+    // a slice to be re-entered as a container.
+    if (p[0] == 0xcf && p[1] == 0xfa && p[2] == 0xed && p[3] == 0xfe)
+        return {true, true, true};
+    if (p[0] == 0xfe && p[1] == 0xed && p[2] == 0xfa && p[3] == 0xcf)
+        return {true, true, false};
+    if (p[0] == 0xce && p[1] == 0xfa && p[2] == 0xed && p[3] == 0xfe)
+        return {true, false, true};
+    if (p[0] == 0xfe && p[1] == 0xed && p[2] == 0xfa && p[3] == 0xce)
+        return {true, false, false};
+    return {};
+}
+
+// Parses one thin Mach-O image: the whole file when it was not fat, or a single
+// slice of a fat container. The reader is built over just [sliceOffset,
+// sliceOffset + sliceSize), so every load command, section entry and name is
+// bounds-checked against the slice rather than against the rest of the file,
+// while the offsets that reach the report are turned back into absolute file
+// offsets -- the hex viewer, sectionForOffset and vaToOffset all address the
+// real file, not the slice. The caller owns the one invariant this cannot
+// check for itself: sliceOffset + sliceSize must be inside the file.
+void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSize,
+                     bool is64, bool littleEndian, ParsedBinary &out) {
+    // mach_header is 28 bytes where mach_header_64 is 32: the 64-bit one ends
+    // in a `reserved` field that the 32-bit one does not have, which shifts the
+    // whole load command chain by four. Every field before it -- cputype,
+    // filetype, ncmds, flags -- sits at the same offset in both.
+    const uint64_t headerSize = is64 ? 32 : 28;
+    if (sliceSize < headerSize) {
+        out.error = is64 ? "Truncated Mach-O 64 header" : "Truncated Mach-O 32 header";
         return;
     }
-    ByteReader r(data, size, littleEndian);
+    ByteReader r(data + sliceOffset, sliceSize, littleEndian);
     uint64_t entropyBudget = kEntropyBudgetBytes;
     uint32_t cpuType = 0, fileType = 0, ncmds = 0, flags = 0;
     r.u32(4, &cpuType);
@@ -1248,12 +1292,31 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
     r.u32(16, &ncmds);
     r.u32(24, &flags);
 
-    out.format = "Mach-O 64";
+    out.format = is64 ? "Mach-O 64" : "Mach-O 32";
     out.endianness = littleEndian ? "Little-Endian" : "Big-Endian";
     out.architecture = machoCpuName(cpuType);
     out.fileType = machoFileTypeName(fileType);
 
-    uint64_t cur = 32;
+    // LC_SEGMENT_64 (0x19) carries segment_command_64, 72 bytes with 64-bit
+    // addresses and section_64 entries of 80 bytes. LC_SEGMENT (0x1) carries
+    // segment_command, 56 bytes with 32-bit addresses and section entries of
+    // 68. A 32-bit image uses only the latter and a 64-bit image only the
+    // former, so reading the wrong struct off the wrong command is not a
+    // mismatch worth tolerating: each word size accepts one command number.
+    const uint32_t segCmd = is64 ? 0x19u : 0x01u;
+    const uint64_t segHeaderSize = is64 ? 72 : 56;
+    const uint64_t sectionSize = is64 ? 80 : 68;
+
+    // Lets the 32-bit layout reuse the loop body below instead of a second copy
+    // of it. A failed read leaves the field zero, and every call here sits
+    // inside a command whose cmdsize has already been bounds-checked.
+    auto u32Wide = [&r](uint64_t off) -> uint64_t {
+        uint32_t v = 0;
+        r.u32(off, &v);
+        return v;
+    };
+
+    uint64_t cur = headerSize;
     bool hasBase = false;
     uint64_t mainEntryOff = 0;
     bool hasMain = false;
@@ -1264,22 +1327,35 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
         if (!r.u32(cur, &cmd) || !r.u32(cur + 4, &cmdsize) || cmdsize < 8 || !r.inRange(cur, cmdsize))
             break;
 
-        if (cmd == 0x19 && cmdsize >= 72) { // LC_SEGMENT_64
+        if (cmd == segCmd && cmdsize >= segHeaderSize) {
             const QString segName = r.cstring(cur + 8, 16);
             uint64_t vmaddr = 0, vmsize = 0, fileoff = 0, filesize = 0;
             uint32_t initprot = 0, nsects = 0;
-            r.u64(cur + 24, &vmaddr);
-            r.u64(cur + 32, &vmsize);
-            r.u64(cur + 40, &fileoff);
-            r.u64(cur + 48, &filesize);
-            r.u32(cur + 60, &initprot);
-            r.u32(cur + 64, &nsects);
+            if (is64) {
+                r.u64(cur + 24, &vmaddr);
+                r.u64(cur + 32, &vmsize);
+                r.u64(cur + 40, &fileoff);
+                r.u64(cur + 48, &filesize);
+                r.u32(cur + 60, &initprot);
+                r.u32(cur + 64, &nsects);
+            } else {
+                // The four address and size fields are 32 bits wide here, which
+                // pulls maxprot, initprot and nsects sixteen bytes earlier.
+                vmaddr = u32Wide(cur + 24);
+                vmsize = u32Wide(cur + 28);
+                fileoff = u32Wide(cur + 32);
+                filesize = u32Wide(cur + 36);
+                r.u32(cur + 44, &initprot);
+                r.u32(cur + 48, &nsects);
+            }
 
             BinarySegment seg;
             seg.type = segName;
             seg.virtualAddress = vmaddr;
             seg.memSize = vmsize;
-            seg.fileOffset = fileoff;
+            // A slice is a byte-for-byte copy of the thin image it was built
+            // from, so its internal file offsets are relative to the slice.
+            seg.fileOffset = sliceOffset + fileoff;
             seg.fileSize = filesize;
             seg.readable = (initprot & 1) != 0;
             seg.writable = (initprot & 2) != 0;
@@ -1291,28 +1367,39 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
                 hasBase = true;
             }
 
-            uint64_t secCur = cur + 72;
+            uint64_t secCur = cur + segHeaderSize;
             const uint32_t maxSects = std::min<uint32_t>(nsects, 256);
-            for (uint32_t s = 0; s < maxSects && secCur + 80 <= cur + cmdsize; ++s) {
+            for (uint32_t s = 0; s < maxSects && secCur + sectionSize <= cur + cmdsize; ++s) {
                 BinarySection sec;
                 sec.name = r.cstring(secCur, 16);
                 sec.type = r.cstring(secCur + 16, 16);
                 uint64_t sAddr = 0, sSize = 0;
                 uint32_t sOff = 0;
-                r.u64(secCur + 32, &sAddr);
-                r.u64(secCur + 40, &sSize);
-                r.u32(secCur + 48, &sOff);
+                if (is64) {
+                    r.u64(secCur + 32, &sAddr);
+                    r.u64(secCur + 40, &sSize);
+                    r.u32(secCur + 48, &sOff);
+                } else {
+                    // addr and size are 32 bits in `section`, so offset moves
+                    // from +48 back to +40.
+                    sAddr = u32Wide(secCur + 32);
+                    sSize = u32Wide(secCur + 36);
+                    r.u32(secCur + 40, &sOff);
+                }
                 sec.virtualAddress = sAddr;
                 sec.virtualSize = sSize;
-                sec.fileOffset = sOff;
+                sec.fileOffset = sliceOffset + sOff;
                 sec.fileSize = (sOff > 0) ? sSize : 0;
                 sec.readable = seg.readable;
                 sec.writable = seg.writable;
                 sec.executable = seg.executable;
-                if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
+                // Checked slice-relative and then scored absolute: the reader
+                // proves sOff + fileSize is inside the slice, and the slice is
+                // inside the file, so the absolute range is too.
+                if (sec.fileSize > 0 && r.inRange(sOff, sec.fileSize))
                     sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
                 out.sections.append(sec);
-                secCur += 80;
+                secCur += sectionSize;
             }
         } else if ((cmd == 0x0c || cmd == 0x80000018 || cmd == 0x8000001f) && cmdsize >= 24) { // LC_LOAD_DYLIB etc.
             uint32_t strOff = 0;
@@ -1341,6 +1428,152 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
                             "Absence of MH_ALLOW_STACK_EXECUTION keeps the stack non-executable."});
     out.mitigations.append({"NX Heap", noHeapExec ? "Enabled" : "Default", noHeapExec ? "good" : "info",
                             "MH_NO_HEAP_EXECUTION marks heap pages non-executable."});
+}
+
+// A fat (universal) container's header, once it has been checked. tableEnd is
+// where the fat_arch table ends, which is also the lowest offset a real slice
+// can start at.
+struct MachOFatHeader {
+    bool is64 = false;      // magic 0xcafebabf: fat_arch_64 entries, not fat_arch
+    uint32_t sliceCount = 0;
+    uint64_t tableEnd = 0;
+};
+
+// Universal binaries hold a handful of slices: two for a current macOS
+// universal build, and half a dozen for an old framework carrying both device
+// and simulator architectures, so 32 is far above anything real. Unlike the
+// ncmds and nsects caps above, this one rejects rather than clamps, because the
+// count is what tells a fat header apart from a Java class file. Both start
+// 0xcafebabe, and in a class file the four bytes a fat header reads as
+// nfat_arch are minor_version followed by major_version, so for the usual
+// minor_version of 0 the count comes out as the major version itself: 45 for
+// Java 1.1, which is the oldest version ever issued, and 65 for Java 21.
+// Rejecting a count over 32 is therefore what keeps binview from announcing a
+// .class as a universal binary, where clamping it to 32 would announce exactly
+// that.
+constexpr uint32_t kMaxFatSlices = 32;
+
+bool readMachOFatHeader(const uint8_t *data, size_t size, MachOFatHeader *fat) {
+    // fat_header and the fat_arch table are big-endian on disk whatever byte
+    // order the slices inside them use, so the byte-swapped be ba fe ca form is
+    // not a container and is not accepted here.
+    if (size < 8 || data[0] != 0xca || data[1] != 0xfe || data[2] != 0xba)
+        return false;
+    if (data[3] != 0xbe && data[3] != 0xbf)
+        return false;
+
+    ByteReader r(data, size, false);
+    uint32_t nfat = 0;
+    if (!r.u32(4, &nfat) || nfat == 0 || nfat > kMaxFatSlices)
+        return false;
+
+    // fat_arch is 20 bytes (five 32-bit fields); fat_arch_64 is 32, because
+    // offset and size widen to 64 bits and a `reserved` field is appended.
+    const bool is64 = (data[3] == 0xbf);
+    const uint64_t entrySize = is64 ? 32 : 20;
+    const uint64_t tableEnd = 8 + static_cast<uint64_t>(nfat) * entrySize;
+    if (!r.inRange(8, tableEnd - 8))
+        return false;
+
+    fat->is64 = is64;
+    fat->sliceCount = nfat;
+    fat->tableEnd = tableEnd;
+    return true;
+}
+
+void parseMachOFat(const uint8_t *data, size_t size, const MachOFatHeader &fat, ParsedBinary &out) {
+    ByteReader r(data, size, false);
+    const uint64_t entrySize = fat.is64 ? 32 : 20;
+
+    // Which slice the report is about. binview runs on x86-64, and the file
+    // offsets it prints are the ones the user scrolls to in the hex pane, so
+    // the x86-64 slice is the useful default; ARM64 is second because every
+    // Apple Silicon build carries one; anything else only wins when neither is
+    // present. A tie goes to the earlier slice.
+    auto rank = [](uint32_t cpu) {
+        switch (cpu) {
+        case 0x01000007: return 0; // x86-64
+        case 0x0100000c: return 1; // ARM64
+        default: return 2;
+        }
+    };
+
+    QStringList archNames;
+    int chosen = -1, chosenRank = 3, readable = 0;
+    uint64_t chosenOffset = 0, chosenSize = 0;
+    MachOImageKind chosenKind;
+
+    for (uint32_t i = 0; i < fat.sliceCount; ++i) {
+        const uint64_t entry = 8 + static_cast<uint64_t>(i) * entrySize;
+        uint32_t cpu = 0;
+        uint64_t offset = 0, length = 0;
+        r.u32(entry, &cpu);
+        if (fat.is64) {
+            r.u64(entry + 8, &offset);
+            r.u64(entry + 16, &length);
+        } else {
+            uint32_t offset32 = 0, length32 = 0;
+            r.u32(entry + 8, &offset32);
+            r.u32(entry + 12, &length32);
+            offset = offset32;
+            length = length32;
+        }
+        // The architecture list is what the container claims it holds, so a
+        // slice that turns out to be unreadable still appears in it.
+        archNames.append(machoCpuName(cpu));
+
+        // Three independent reasons to drop a slice, each of them something a
+        // crafted header does and a real one never does: it does not fit inside
+        // the file; it overlaps the fat_arch table that described it, which at
+        // offset 0 would make the slice the container itself and parsing it
+        // again unbounded recursion; or it does not begin with a thin Mach-O
+        // magic, which is also how a nested 0xcafebabe is turned away.
+        if (!r.inRange(offset, length) || offset < fat.tableEnd)
+            continue;
+        const MachOImageKind kind = classifyMachOMagic(data, size, offset);
+        if (!kind.valid || length < (kind.is64 ? 32u : 28u))
+            continue;
+
+        ++readable;
+        if (rank(cpu) < chosenRank) {
+            chosenRank = rank(cpu);
+            chosen = static_cast<int>(i);
+            chosenOffset = offset;
+            chosenSize = length;
+            chosenKind = kind;
+        }
+    }
+
+    if (chosen < 0) {
+        out.error = QString("Mach-O universal binary declares %1 architecture slice(s) (%2) "
+                            "but none of them holds a readable Mach-O image inside the file.")
+                        .arg(fat.sliceCount)
+                        .arg(archNames.join(", "));
+        return;
+    }
+
+    parseMachOImage(data, chosenOffset, chosenSize, chosenKind.is64, chosenKind.littleEndian, out);
+
+    // Everything above this line describes one slice, so the container itself
+    // is only visible in the format and in this note. Both are already printed
+    // by the CLI report and shown by the GUI, which is why the architecture
+    // list lives in a finding rather than in a new field nothing renders.
+    out.format = chosenKind.is64 ? QStringLiteral("Mach-O 64 Universal")
+                                 : QStringLiteral("Mach-O 32 Universal");
+    QString detail = QString("Mach-O fat container. This report describes the %1 slice at "
+                             "file offset 0x%2 (%3 bytes); the other slices are not parsed.")
+                         .arg(archNames.at(chosen))
+                         .arg(chosenOffset, 0, 16)
+                         .arg(chosenSize);
+    const int skipped = static_cast<int>(fat.sliceCount) - readable;
+    if (skipped > 0) {
+        detail += QString(" %1 declared %2 skipped: no readable Mach-O image at the stated offset.")
+                      .arg(skipped)
+                      .arg(skipped == 1 ? "slice was" : "slices were");
+    }
+    out.findings.append({"info",
+                         QString("Universal binary: %1").arg(archNames.join(", ")),
+                         detail});
 }
 
 void buildDefensiveTriage(ParsedBinary &out) {
@@ -1613,6 +1846,18 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
     out.overallEntropy = shannonEntropy(data, size);
     out.entropyProfile = computeEntropyProfile(data, size, 128);
 
+    // Both Mach-O entry points have to read a header before the dispatch below
+    // can name a format at all, so they are classified up front. The fat header
+    // is the reason: 0xcafebabe alone does not mean universal binary, since a
+    // Java class file starts with the same four bytes, and calling a .class a
+    // Mach-O would be a worse answer than calling it raw. Only once the slice
+    // count and the fat_arch table have checked out has the file claimed to be
+    // a container, and from there a bad slice is an error and not a hint that
+    // this was some other format.
+    const MachOImageKind machoThin = classifyMachOMagic(data, size, 0);
+    MachOFatHeader machoFat;
+    const bool machoIsFat = readMachOFatHeader(data, size, &machoFat);
+
     // The format is set from the magic up front: a parse that bails out half
     // way through still has to report what the file claims to be. Each parser
     // overwrites it with the exact variant (ELF64, PE32+, ...) once it knows.
@@ -1622,11 +1867,12 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
     } else if (size >= 64 && data[0] == 'M' && data[1] == 'Z') {
         out.format = "PE";
         parsePe(data, size, out);
-    } else if (size >= 4 && ((data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe)
-                          || (data[0] == 0xfe && data[1] == 0xed && data[2] == 0xfa && data[3] == 0xcf))) {
-        const bool le = (data[0] == 0xcf);
+    } else if (machoThin.valid) {
         out.format = "Mach-O";
-        parseMachO64(data, size, le, out);
+        parseMachOImage(data, 0, size, machoThin.is64, machoThin.littleEndian, out);
+    } else if (machoIsFat) {
+        out.format = "Mach-O Universal";
+        parseMachOFat(data, size, machoFat, out);
     } else {
         out.format = "Raw";
         out.fileType = "Unrecognized / Raw Binary";

@@ -258,6 +258,166 @@ inline QByteArray buildSyntheticMachO64Rich(bool bigEndian = false) {
     return m;
 }
 
+// Minimal 32-bit Mach-O executable: one __TEXT segment with one __text
+// section. Nothing in a 32-bit image sits where the 64-bit parser expects it:
+// mach_header is 28 bytes rather than 32, so the load command chain starts four
+// bytes earlier; the segment command is LC_SEGMENT (0x1) rather than
+// LC_SEGMENT_64 (0x19) and is 56 bytes rather than 72; and its section entries
+// are 68 bytes rather than 80. Reading this with the 64-bit layout finds no
+// load command at all, so the whole report comes back empty.
+inline QByteArray buildSyntheticMachO32() {
+    QByteArray m(0x200, '\0');
+    putU32(m, 0, 0xfeedfaceu);  // MH_MAGIC (LE on disk: ce fa ed fe)
+    putU32(m, 4, 7);            // x86
+    putU32(m, 12, 2);           // MH_EXECUTE
+    putU32(m, 16, 1);           // ncmds
+    putU32(m, 20, 56 + 68);     // sizeofcmds
+    putU32(m, 24, 0x00200000u); // MH_PIE
+
+    // LC_SEGMENT begins at 28, where mach_header_64's `reserved` field would be.
+    const int seg = 28;
+    putU32(m, seg, 0x1);
+    putU32(m, seg + 4, 56 + 68);
+    std::memcpy(m.data() + seg + 8, "__TEXT", 6);
+    putU32(m, seg + 24, 0x1000);  // vmaddr (32-bit)
+    putU32(m, seg + 28, 0x1000);  // vmsize (32-bit)
+    putU32(m, seg + 32, 0);       // fileoff (32-bit)
+    putU32(m, seg + 36, 0x200);   // filesize (32-bit)
+    putU32(m, seg + 40, 7);       // maxprot
+    putU32(m, seg + 44, 5);       // initprot R-X
+    putU32(m, seg + 48, 1);       // nsects
+
+    const int s0 = seg + 56;
+    std::memcpy(m.data() + s0, "__text", 6);
+    std::memcpy(m.data() + s0 + 16, "__TEXT", 6);
+    putU32(m, s0 + 32, 0x1100); // addr (32-bit)
+    putU32(m, s0 + 36, 0x80);   // size (32-bit)
+    putU32(m, s0 + 40, 0x100);  // offset, four bytes earlier than in section_64
+    std::memcpy(m.data() + 0x100, "32-bit mach-o text payload", 26);
+    return m;
+}
+
+// Fat (universal) container holding two thin 64-bit slices: the ARM64
+// executable first, then the x86-64 dylib. The order is deliberate -- the
+// parser prefers the x86-64 slice, so a report describing the ARM64 one means
+// it simply took the first entry. fat_header and every fat_arch are big-endian
+// on disk whatever byte order the slices themselves use.
+inline QByteArray buildSyntheticMachOFat() {
+    const QByteArray arm = buildSyntheticMachO64();          // ARM64, MH_EXECUTE
+    const QByteArray x86 = buildSyntheticMachO64Rich(false); // x86-64, MH_DYLIB
+    const int off0 = 0x1000, off1 = 0x2000;
+    QByteArray f(off1 + static_cast<int>(x86.size()), '\0');
+
+    putU32Be(f, 0, 0xcafebabeu); // FAT_MAGIC: ca fe ba be
+    putU32Be(f, 4, 2);           // nfat_arch
+
+    putU32Be(f, 8, 0x0100000cu); // fat_arch 0: cputype ARM64
+    putU32Be(f, 12, 0);          // cpusubtype
+    putU32Be(f, 16, off0);       // offset
+    putU32Be(f, 20, static_cast<uint32_t>(arm.size()));
+    putU32Be(f, 24, 12);         // align, 2^12
+
+    putU32Be(f, 28, 0x01000007u); // fat_arch 1: cputype x86-64
+    putU32Be(f, 32, 3);
+    putU32Be(f, 36, off1);
+    putU32Be(f, 40, static_cast<uint32_t>(x86.size()));
+    putU32Be(f, 44, 12);
+
+    std::memcpy(f.data() + off0, arm.constData(), static_cast<size_t>(arm.size()));
+    std::memcpy(f.data() + off1, x86.constData(), static_cast<size_t>(x86.size()));
+    return f;
+}
+
+// The same two slices in a FAT_MAGIC_64 container. fat_arch_64 widens offset
+// and size to 64 bits and appends a `reserved` field, so an entry is 32 bytes
+// rather than 20 and the second entry starts twelve bytes further along than a
+// fat_arch reader would look for it.
+inline QByteArray buildSyntheticMachOFat64() {
+    const QByteArray arm = buildSyntheticMachO64();
+    const QByteArray x86 = buildSyntheticMachO64Rich(false);
+    const int off0 = 0x1000, off1 = 0x2000;
+    QByteArray f(off1 + static_cast<int>(x86.size()), '\0');
+
+    putU32Be(f, 0, 0xcafebabfu); // FAT_MAGIC_64: ca fe ba bf
+    putU32Be(f, 4, 2);
+
+    putU32Be(f, 8, 0x0100000cu);  // fat_arch_64 0: cputype ARM64
+    putU32Be(f, 12, 0);           // cpusubtype
+    putU64Be(f, 16, off0);        // offset, 64-bit
+    putU64Be(f, 24, static_cast<uint64_t>(arm.size())); // size, 64-bit
+    putU32Be(f, 32, 12);          // align
+    putU32Be(f, 36, 0);           // reserved
+
+    putU32Be(f, 40, 0x01000007u); // fat_arch_64 1: cputype x86-64
+    putU32Be(f, 44, 3);
+    putU64Be(f, 48, off1);
+    putU64Be(f, 56, static_cast<uint64_t>(x86.size()));
+    putU32Be(f, 64, 12);
+    putU32Be(f, 68, 0);
+
+    std::memcpy(f.data() + off0, arm.constData(), static_cast<size_t>(arm.size()));
+    std::memcpy(f.data() + off1, x86.constData(), static_cast<size_t>(x86.size()));
+    return f;
+}
+
+// Fat container whose slice table is pure fiction. Every field in it is
+// attacker-controlled, so each of the four entries is one of the shapes a
+// crafted header uses, and each is turned away by a different check.
+//
+// The slice at offset 0 is the one that would cost the most: there the slice is
+// the fat file itself, so a parser that re-entered slices as containers would
+// never come back. The last one is the subtle one -- a real Mach-O header, at
+// an offset that is inside the file, declaring a length sixteen times the size
+// of the whole file. Its magic and its offset both check out, so only the
+// length check stands between it and a reader windowed far past the end of the
+// buffer, which is a straight out-of-bounds read.
+inline QByteArray buildHostileMachOFat() {
+    QByteArray f(0x100, '\0');
+    putU32Be(f, 0, 0xcafebabeu);
+    putU32Be(f, 4, 4); // fat_arch table ends at 8 + 4 * 20 = 88
+
+    putU32Be(f, 8, 0x01000007u);  // x86-64
+    putU32Be(f, 16, 0x40000000u); // offset: a gigabyte past a 256-byte file
+    putU32Be(f, 20, 0x1000);
+
+    putU32Be(f, 28, 0x0100000cu); // ARM64
+    putU32Be(f, 36, 0);           // offset: the container itself
+    putU32Be(f, 40, static_cast<uint32_t>(f.size()));
+
+    putU32Be(f, 48, 7);           // x86
+    putU32Be(f, 56, 0x60);        // offset and size both inside the file, but
+    putU32Be(f, 60, 0x20);        // no Mach-O magic sits at that offset
+
+    putU32Be(f, 68, 0x01000007u); // x86-64
+    putU32Be(f, 76, 0x80);        // offset past the table and inside the file
+    putU32Be(f, 80, 0x10000);     // size: sixteen times the whole file
+
+    // A real, complete mach_header_64 at that offset, so that nothing but the
+    // declared length can keep this slice from being parsed.
+    putU32(f, 0x80, 0xfeedfacfu);
+    putU32(f, 0x84, 0x01000007u); // x86-64
+    putU32(f, 0x8c, 2);           // MH_EXECUTE
+    putU32(f, 0x90, 0);           // ncmds
+
+    return f;
+}
+
+// A Java class file, which starts with the same 0xcafebabe as a fat Mach-O.
+// The four bytes a fat header reads as nfat_arch are minor_version followed by
+// major_version here, so for the usual minor_version of 0 the count comes out
+// as the major version itself: 65 for Java 21, and never below 45, which is
+// Java 1.1. The file has to be large enough to hold the 1300-byte fat_arch
+// table those 65 slices would need, or the bounds check rather than the slice
+// cap is what rejects it, and real class files are kilobytes.
+inline QByteArray buildJavaClassFile() {
+    QByteArray c(4096, '\0');
+    putU32Be(c, 0, 0xcafebabeu);
+    putU32Be(c, 4, 0x00000041u); // minor_version 0, major_version 65
+    putU32Be(c, 8, 0x012d0700u); // constant_pool_count 301, then tag 7 (Class)
+    std::memcpy(c.data() + 12, "\x00\x02\x01\x00\x10""java/lang/Object", 21);
+    return c;
+}
+
 // Minimal ELF32 executable with PT_INTERP, a section header table, a string
 // table and a .symtab holding __stack_chk_fail. Every real binary on an x86-64
 // system is ELF64, so the whole 32-bit branch is otherwise never taken.
