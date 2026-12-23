@@ -20,4 +20,7 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/binview.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/binview.svg"
   install -Dm644 "$startdir/binview.desktop" "$pkgdir/usr/share/applications/binview.desktop"
+  install -Dm644 man/binview.1 "$pkgdir/usr/share/man/man1/binview.1"
+  install -Dm644 completions/binview.bash "$pkgdir/usr/share/bash-completion/completions/binview"
+  install -Dm644 completions/_binview "$pkgdir/usr/share/zsh/site-functions/_binview"
 }

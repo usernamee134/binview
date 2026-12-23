@@ -1,0 +1,26 @@
+#compdef binview
+
+# zsh completion for binview. The option list mirrors the comparisons in
+# runCli() in src/main.cpp; -h/--help and -f are accepted there but absent from
+# the usage text.
+
+_binview() {
+    _arguments -s -S \
+        '(- *)'{-h,--help}'[show usage and exit]' \
+        '(- *)'{-V,--version}'[print the version and exit]' \
+        '--json[print the full structured report as JSON]' \
+        '--sections[print only the section and segment tables]' \
+        '--symbols[print the full demangled symbol tables]' \
+        '--strings[print extracted ASCII and UTF-16LE strings]' \
+        '--all[print the full report with all symbols and strings]' \
+        {-f,--filter}'[restrict symbols or strings to a substring]:text:' \
+        '--hex[dump a hex slice at an offset or virtual address]:offset (hex):' \
+        '--min[minimum string length, 3 to 32]:length:(3 4 6 8 10 12 16 20 24 32)' \
+        '(-p --pager)'{-P,--no-pager,--stdout}'[write straight to the terminal]' \
+        '(-P --no-pager --stdout)'{-p,--pager}'[page even the short summary]' \
+        '--no-color[disable ANSI colour]' \
+        '--gui[launch the graphical interface]' \
+        '*:binary file:_files'
+}
+
+_binview "$@"

@@ -1,0 +1,180 @@
+.TH BINVIEW 1 "2026-12-23" "binview 0.2.0" "User Commands"
+.SH NAME
+binview \- inspect ELF, PE and Mach\-O binaries in one pass
+.SH SYNOPSIS
+.B binview
+.I file
+.RI [ options ]
+.br
+.B binview \-\-gui
+.RI [ file ]
+.br
+.B binview open
+.RI [ file ]
+.SH DESCRIPTION
+.B binview
+parses a binary natively and prints in a single report what would otherwise
+take
+.BR readelf (1),
+.BR objdump (1),
+.BR nm (1),
+.BR strings (1)
+and a hex dumper to assemble: container format and architecture, entry point
+and image base, interpreter, build ID, section and segment tables with
+per\-section entropy, demangled symbols, imports and exports, extracted ASCII
+and UTF\-16LE strings, SHA\-256 and MD5, and the state of the usual hardening
+mitigations.
+.PP
+With no options it prints the summary report. The output goes through a pager
+when standard output is a terminal and the report is long.
+.PP
+Started with no arguments and no terminal on any standard stream, as happens
+from a desktop launcher,
+.B binview
+opens its graphical interface instead. Run from a shell with no arguments it
+prints usage.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print the full structured report as JSON. Paged in a terminal.
+.TP
+.B \-\-sections
+Print only the section and segment tables.
+.TP
+.B \-\-symbols
+Print the full demangled import, export and symbol tables.
+.TP
+.B \-\-strings
+Print extracted ASCII and UTF\-16LE strings.
+.TP
+.B \-\-all
+Print the full report together with all symbols and all strings.
+.TP
+.BR \-f ", " \-\-filter " " \fItext\fR
+Restrict symbols or strings to those containing
+.IR text ,
+case\-insensitively. The short form
+.B \-f
+is accepted but is not listed by
+.BR "binview \-\-help" .
+.TP
+.BI \-\-hex " offset|va " [ len ]
+Dump
+.I len
+bytes (256 by default) as hex and ASCII. The argument is taken as a virtual
+address when it resolves to one through the section table, and as a file
+offset otherwise.
+.TP
+.BI \-\-min " N"
+Minimum string length, between 3 and 32. The default is 4.
+.TP
+.BR \-P ", " \-\-no\-pager ", " \-\-stdout
+Write directly to the terminal instead of paging.
+.TP
+.BR \-p ", " \-\-pager
+Page even the short summary output.
+.TP
+.B \-\-no\-color
+Disable ANSI colour.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit. Accepted but not listed by
+.BR "binview \-\-help" .
+.TP
+.B \-\-gui
+Launch the graphical interface.
+.TP
+.B \-\-
+Treat every remaining argument as a file name. Needed for a file whose name
+begins with a dash.
+.SH EXIT STATUS
+.TP
+.B 0
+The file was read. Note that a file binview could not parse still exits 0 when
+its raw bytes were readable: the hex dump, hashes and entropy of a malformed
+binary are usually what is wanted, and the parse failure is reported on
+standard error and as a
+.B Parse error
+line in the report.
+.TP
+.B 1
+The file could not be read at all.
+.TP
+.B 2
+The command line was wrong: an unknown option, or a missing or out\-of\-range
+option value.
+.SH ENVIRONMENT
+.TP
+.B BINVIEW_PAGER
+Pager to use, taking precedence over
+.BR PAGER .
+.TP
+.B PAGER
+Pager to use. The default is
+.BR "less \-R" .
+Set to the empty string to disable paging.
+.TP
+.B NO_COLOR
+When set, disables ANSI colour.
+.SH EXAMPLES
+Summary report for a system binary:
+.PP
+.RS
+.EX
+binview /usr/bin/ls
+.EE
+.RE
+.PP
+Every symbol whose name mentions a fortified wrapper:
+.PP
+.RS
+.EX
+binview \-\-symbols \-\-filter _chk /usr/lib/libc.so.6
+.EE
+.RE
+.PP
+Sixty\-four bytes at a virtual address, straight to the terminal:
+.PP
+.RS
+.EX
+binview \-\-hex 1000 40 \-P ./target
+.EE
+.RE
+.PP
+Machine\-readable mitigations:
+.PP
+.RS
+.EX
+binview \-\-json ./target | jq '.mitigations'
+.EE
+.RE
+.SH NOTES
+Addresses and offsets are read as hexadecimal without a prefix, so
+.B 100
+means
+.BR 0x100 .
+.PP
+Supported containers are ELF32, ELF64, PE32, PE32+ and 64\-bit Mach\-O.
+Fat/universal Mach\-O and 32\-bit Mach\-O are not parsed and are reported as raw
+data. ELF files using extended section numbering, where
+.B e_shnum
+is zero and the real count lives in section header zero, are not handled.
+.PP
+Section entropy is computed from a sample spread across sections larger than
+four mebibytes rather than from every byte, so that a crafted section table
+cannot turn the report into an arbitrarily long scan. Values for such sections
+may differ slightly from a full pass.
+.PP
+The whole file is memory mapped, and the report is built on one thread, so a
+file of a few hundred megabytes takes a few seconds and is held in memory in
+full.
+.SH SEE ALSO
+.BR readelf (1),
+.BR objdump (1),
+.BR nm (1),
+.BR strings (1),
+.BR checksec (1),
+.BR rabin2 (1)
