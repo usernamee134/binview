@@ -89,6 +89,58 @@ private:
     bool m_le;
 };
 
+// Every name a parser reads is clamped to this. ByteReader::cstring already
+// stops at the end of the file, but "the rest of the file" is not a bound: the
+// callers used to pass the remaining size of a string table, and a crafted
+// table that lies about its size and holds no NUL turns every lookup into a
+// scan to EOF. The longest mangled symbol in libLLVM.so is 715 bytes, so 4 KiB
+// leaves a wide margin over anything a real toolchain emits.
+constexpr uint64_t kMaxNameLength = 4096;
+
+// Caps for a whole file, not per section. The old per-section limit of 20000
+// symbols did nothing against a header table that declares 4096 symbol-table
+// sections: that is 81.9M iterations, each one a string-table scan.
+constexpr uint64_t kMaxSymbolsPerFile = 250000;
+constexpr uint64_t kMaxSymbolNameBytes = 16ULL * 1024 * 1024;
+
+// Section entropy is a heuristic ("is this section packed?"), so a sample
+// answers it as well as the whole section does -- and it has to be a sample,
+// because a 256 KiB section header table can declare 4096 sections that each
+// claim the entire file. Scanning all of them is quadratic in the file size.
+constexpr uint64_t kEntropySampleBytes = 4ULL * 1024 * 1024;
+constexpr uint64_t kEntropyBudgetBytes = 64ULL * 1024 * 1024;
+
+double budgetedSectionEntropy(const uint8_t *data, uint64_t offset, uint64_t size,
+                              uint64_t *budget) {
+    const uint64_t sample = std::min<uint64_t>(size, kEntropySampleBytes);
+    if (sample == 0 || *budget < sample)
+        return 0.0;
+    *budget -= sample;
+    if (sample == size)
+        return BinaryParser::shannonEntropy(data + offset, static_cast<size_t>(size));
+
+    // Spread the sample evenly over the whole section instead of taking a
+    // prefix. The first megabyte of libLLVM's 59 MiB .rodata reads 5.52 while
+    // the section as a whole reads 4.85, so a prefix is not representative.
+    constexpr uint64_t kChunks = 64;
+    const uint64_t chunk = sample / kChunks;
+    std::array<uint64_t, 256> counts{};
+    for (uint64_t c = 0; c < kChunks; ++c) {
+        const uint64_t start = ((size - chunk) * c) / (kChunks - 1);
+        for (uint64_t i = 0; i < chunk; ++i)
+            ++counts[data[offset + start + i]];
+    }
+    const double total = static_cast<double>(chunk * kChunks);
+    double entropy = 0.0;
+    for (uint64_t n : counts) {
+        if (n == 0)
+            continue;
+        const double p = static_cast<double>(n) / total;
+        entropy -= p * std::log2(p);
+    }
+    return entropy;
+}
+
 QString elfMachineName(uint16_t machine) {
     switch (machine) {
     case 3: return "x86 (i386)";
@@ -318,6 +370,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     out.endianness = isLe ? "Little-Endian" : "Big-Endian";
 
     ByteReader r(data, size, isLe);
+    uint64_t entropyBudget = kEntropyBudgetBytes;
     uint16_t eType = 0, eMachine = 0, ePhentsize = 0, ePhnum = 0, eShentsize = 0, eShnum = 0, eShstrndx = 0;
     uint64_t eEntry = 0, ePhoff = 0, eShoff = 0;
 
@@ -485,7 +538,8 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         const auto &sh = rawSections[i];
         BinarySection sec;
         if (shstrSize > 0 && sh.nameOff < shstrSize)
-            sec.name = r.cstring(shstrOffset + sh.nameOff, shstrSize - sh.nameOff);
+            sec.name = r.cstring(shstrOffset + sh.nameOff,
+                                 std::min<uint64_t>(shstrSize - sh.nameOff, kMaxNameLength));
         if (sec.name.isEmpty())
             sec.name = (i == 0) ? "(null)" : QString(".sec_%1").arg(i);
         sec.type = elfShTypeName(sh.type);
@@ -497,7 +551,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         sec.writable = (sh.flags & 0x1) != 0;
         sec.executable = (sh.flags & 0x4) != 0;
         if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
-            sec.entropy = BinaryParser::shannonEntropy(data + sec.fileOffset, static_cast<size_t>(sec.fileSize));
+            sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
 
         if (sh.type == 2)
             hasSymtab = true;
@@ -521,6 +575,9 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     bool df1Pie = false;
     bool hasTextRel = false;
     QString rpath, runpath;
+    // DT_NEEDED can repeat up to the 4096-entry cap, and QStringList::contains
+    // compares every string it already holds, so the dedup was itself O(n^2).
+    QSet<QString> seenLibraries;
     if (dynSize > 0 && r.inRange(dynOffset, dynSize)) {
         const uint64_t entrySize = is64 ? 16 : 8;
         const uint64_t count = std::min<uint64_t>(dynSize / entrySize, 4096);
@@ -540,15 +597,18 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             if (tag == 0)
                 break;
             if (tag == 1 && dynstrSize > 0 && val < dynstrSize) {
-                const QString lib = r.cstring(dynstrOffset + val, dynstrSize - val);
-                if (!lib.isEmpty() && !out.neededLibraries.contains(lib))
+                const QString lib = r.cstring(dynstrOffset + val,
+                                              std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
+                if (!lib.isEmpty() && !seenLibraries.contains(lib)) {
+                    seenLibraries.insert(lib);
                     out.neededLibraries.append(lib);
+                }
             } else if (tag == 15 && dynstrSize > 0 && val < dynstrSize) {
-                rpath = r.cstring(dynstrOffset + val, dynstrSize - val);
+                rpath = r.cstring(dynstrOffset + val, std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
             } else if (tag == 22) {
                 hasTextRel = true;
             } else if (tag == 29 && dynstrSize > 0 && val < dynstrSize) {
-                runpath = r.cstring(dynstrOffset + val, dynstrSize - val);
+                runpath = r.cstring(dynstrOffset + val, std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
             } else if (tag == 24) {
                 bindNow = true;
             } else if (tag == 30) {
@@ -565,8 +625,12 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     bool hasCanary = false;
     bool hasFortify = false;
     QSet<QString> seenSymbols;
+    uint64_t symbolBudget = kMaxSymbolsPerFile;
+    uint64_t nameByteBudget = kMaxSymbolNameBytes;
 
     for (int sIdx = 0; sIdx < rawSections.size(); ++sIdx) {
+        if (symbolBudget == 0 || nameByteBudget == 0)
+            break;
         const auto &sh = rawSections[sIdx];
         if (sh.type != 2 && sh.type != 11)
             continue;
@@ -576,7 +640,8 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         const uint64_t entSize = sh.entsize > 0 ? sh.entsize : (is64 ? 24 : 16);
         if (entSize < (is64 ? 24 : 16) || !r.inRange(sh.offset, sh.size))
             continue;
-        const uint64_t count = std::min<uint64_t>(sh.size / entSize, 20000);
+        const uint64_t count = std::min<uint64_t>(sh.size / entSize, symbolBudget);
+        symbolBudget -= count;
         const bool isDyn = (sh.type == 11);
 
         for (uint64_t i = 0; i < count; ++i) {
@@ -604,9 +669,17 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
             if (stName == 0 || stName >= strSec.size)
                 continue;
-            const QString rawName = r.cstring(strSec.offset + stName, strSec.size - stName);
+            const QString rawName = r.cstring(strSec.offset + stName,
+                                              std::min<uint64_t>(strSec.size - stName, kMaxNameLength));
             if (rawName.isEmpty())
                 continue;
+            // Names are kept twice over, in the symbol and in the dedup key, so
+            // the count cap alone is not enough: 250000 names of 4 KiB each
+            // would still be a gigabyte.
+            const uint64_t nameCost = static_cast<uint64_t>(rawName.size());
+            if (nameCost > nameByteBudget)
+                break;
+            nameByteBudget -= nameCost;
 
             if (rawName == "__stack_chk_fail" || rawName == "__stack_chk_guard")
                 hasCanary = true;
@@ -765,6 +838,7 @@ bool peRvaToOffset(uint64_t rva, const QVector<BinarySection> &sections, uint64_
 
 void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     ByteReader r(data, size, true);
+    uint64_t entropyBudget = kEntropyBudgetBytes;
     uint32_t peOff = 0;
     if (!r.u32(0x3c, &peOff) || !r.inRange(peOff, 24)) {
         out.error = "Invalid PE e_lfanew pointer";
@@ -857,7 +931,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         sec.writable = (secChars & 0x80000000) != 0;
         sec.executable = (secChars & 0x20000000) != 0;
         if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
-            sec.entropy = BinaryParser::shannonEntropy(data + sec.fileOffset, static_cast<size_t>(sec.fileSize));
+            sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
         out.sections.append(sec);
     }
 
@@ -1037,6 +1111,7 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
         return;
     }
     ByteReader r(data, size, littleEndian);
+    uint64_t entropyBudget = kEntropyBudgetBytes;
     uint32_t cpuType = 0, fileType = 0, ncmds = 0, flags = 0;
     r.u32(4, &cpuType);
     r.u32(12, &fileType);
@@ -1105,7 +1180,7 @@ void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBin
                 sec.writable = seg.writable;
                 sec.executable = seg.executable;
                 if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
-                    sec.entropy = BinaryParser::shannonEntropy(data + sec.fileOffset, static_cast<size_t>(sec.fileSize));
+                    sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
                 out.sections.append(sec);
                 secCur += 80;
             }

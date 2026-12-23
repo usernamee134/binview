@@ -329,4 +329,99 @@ inline QByteArray buildSyntheticElf32() {
     return e;
 }
 
+// ELF64 whose .dynsym points every symbol name at a string table that claims
+// to be 4 GiB and holds no NUL byte. ByteReader::cstring stops at the end of
+// the file, but "the rest of the file" is not a bound: each symbol scans to EOF
+// and keeps its own copy, and the unique st_value defeats the dedup key. Before
+// the name clamp a 533 KiB file of this shape reached 5.1 GiB of RSS.
+inline QByteArray buildSymbolBombElf64(int tailBytes = 8192, int nsyms = 500) {
+    const QByteArray shstr("\0.shstrtab\0.dynsym\0.fakestr\0", 28);
+    const int shoff = 0x40;
+    const int nsh = 4;
+    const int shstrOff = shoff + nsh * 64;
+    const int dynsymOff = (shstrOff + static_cast<int>(shstr.size()) + 15) & ~15;
+    const int dynsymSize = nsyms * 24;
+    const int fakeOff = dynsymOff + dynsymSize;
+    const int total = fakeOff + tailBytes;
+
+    QByteArray e(total, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 2; // ELFCLASS64
+    e[5] = 1; // ELFDATA2LSB
+    e[6] = 1; // EV_CURRENT
+    putU16(e, 16, 3);    // ET_DYN
+    putU16(e, 18, 0x3e); // EM_X86_64
+    putU64(e, 40, static_cast<uint64_t>(shoff));
+    putU16(e, 58, 64);   // e_shentsize
+    putU16(e, 60, nsh);
+    putU16(e, 62, 1);    // e_shstrndx
+
+    auto shdr = [&](int i, uint32_t name, uint32_t type, uint64_t off,
+                    uint64_t size, uint32_t link, uint64_t entsize) {
+        const int b = shoff + i * 64;
+        putU32(e, b, name);
+        putU32(e, b + 4, type);
+        putU64(e, b + 24, off);
+        putU64(e, b + 32, size);
+        putU32(e, b + 40, link);
+        putU64(e, b + 56, entsize);
+    };
+    shdr(1, 1, 3, static_cast<uint64_t>(shstrOff), static_cast<uint64_t>(shstr.size()), 0, 0);
+    shdr(2, 11, 11, static_cast<uint64_t>(dynsymOff), static_cast<uint64_t>(dynsymSize), 3, 24);
+    shdr(3, 19, 3, static_cast<uint64_t>(fakeOff), 0xffffffffULL, 0, 0);
+
+    std::memcpy(e.data() + shstrOff, shstr.constData(), static_cast<size_t>(shstr.size()));
+
+    for (int i = 0; i < nsyms; ++i) {
+        const int b = dynsymOff + i * 24;
+        putU32(e, b, 1);  // st_name -> fakeOff + 1
+        e[b + 4] = 0x12;  // GLOBAL | FUNC
+        putU16(e, b + 6, 1);
+        putU64(e, b + 8, 0x400000ULL + static_cast<uint64_t>(i)); // unique: no dedup
+    }
+    std::memset(e.data() + fakeOff, 'A', static_cast<size_t>(tailBytes));
+    return e;
+}
+
+// ELF64 whose section header table declares many sections that each claim the
+// whole payload. A 256 KiB header table used to buy gigabytes of entropy
+// scanning, since every section got its own full pass.
+inline QByteArray buildSectionEntropyBombElf64(int payloadBytes = 1024 * 1024,
+                                               int nsec = 200) {
+    const QByteArray shstr("\0.payload\0", 11);
+    const int shoff = 0x40;
+    const int shstrOff = shoff + nsec * 64;
+    const int payloadOff = (shstrOff + static_cast<int>(shstr.size()) + 15) & ~15;
+    const int total = payloadOff + payloadBytes;
+
+    QByteArray e(total, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 2;
+    e[5] = 1;
+    e[6] = 1;
+    putU16(e, 16, 3);
+    putU16(e, 18, 0x3e);
+    putU64(e, 40, static_cast<uint64_t>(shoff));
+    putU16(e, 58, 64);
+    putU16(e, 60, static_cast<uint16_t>(nsec));
+    putU16(e, 62, 1);
+
+    // Section 1 is the real string table; 2..n all claim the whole payload.
+    putU32(e, shoff + 64, 1);
+    putU32(e, shoff + 64 + 4, 3);
+    putU64(e, shoff + 64 + 24, static_cast<uint64_t>(shstrOff));
+    putU64(e, shoff + 64 + 32, static_cast<uint64_t>(shstr.size()));
+    for (int i = 2; i < nsec; ++i) {
+        const int b = shoff + i * 64;
+        putU32(e, b, 1);     // sh_name -> ".payload"
+        putU32(e, b + 4, 1); // SHT_PROGBITS
+        putU64(e, b + 24, static_cast<uint64_t>(payloadOff));
+        putU64(e, b + 32, static_cast<uint64_t>(payloadBytes));
+    }
+    std::memcpy(e.data() + shstrOff, shstr.constData(), static_cast<size_t>(shstr.size()));
+    for (int i = 0; i < payloadBytes; ++i)
+        e[payloadOff + i] = static_cast<char>((i * 7) & 0xff);
+    return e;
+}
+
 } // namespace synth

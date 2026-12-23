@@ -209,6 +209,46 @@ private slots:
         QVERIFY(foundNeedle);
     }
 
+    void boundsHostileStringTables() {
+        // A string table that lies about its size and holds no NUL byte used to
+        // make every one of up to 20000 symbols scan to EOF and keep its own
+        // copy: a 533 KiB file reached 5.1 GiB of RSS. Names are now clamped,
+        // so the cost no longer scales with the file.
+        const QByteArray bomb = synth::buildSymbolBombElf64(8192, 500);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(bomb.constData()), bomb.size(), "bomb.so");
+        QVERIFY(p.valid);
+        QVERIFY(!p.symbols.isEmpty());
+
+        qsizetype longest = 0;
+        for (const auto &sym : p.symbols)
+            longest = std::max(longest, sym.rawName.size());
+        // The tail is 8192 NUL-free bytes, so without the clamp the names would
+        // come back 8191 characters long.
+        QVERIFY2(longest <= 4096, qPrintable(QString("longest name: %1").arg(longest)));
+        QVERIFY(longest > 0);
+    }
+
+    void boundsSectionEntropyScanning() {
+        // 200 sections that each claim the same 1 MiB payload. The entropy pass
+        // is budgeted per file, so the later sections are left unscored instead
+        // of costing another full scan each.
+        const QByteArray bomb = synth::buildSectionEntropyBombElf64(1024 * 1024, 200);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(bomb.constData()), bomb.size(), "entbomb.so");
+        QVERIFY(p.valid);
+        QCOMPARE(p.sections.size(), 200);
+
+        int scored = 0, unscored = 0;
+        for (const auto &s : p.sections) {
+            if (s.fileSize == 0)
+                continue;
+            (s.entropy > 0.0 ? scored : unscored)++;
+        }
+        QVERIFY2(scored > 0, "no section was scored at all");
+        QVERIFY2(unscored > 0, "the entropy budget never kicked in");
+    }
+
     void themeAndTranslatorWork() {
         QTemporaryDir dir;
         Theme fallback(dir.path());
