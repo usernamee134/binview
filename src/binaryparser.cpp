@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QHash>
 #include <QSet>
 #include <QTimeZone>
 #include <algorithm>
@@ -356,6 +357,17 @@ void parseElfNotesRegion(const ByteReader &r, uint64_t offset, uint64_t size,
     }
 }
 
+// ELF reserves the top of the 16-bit section index space, so a count or an
+// index that reads 0xffff is a marker and not a value: both e_shnum and
+// e_phnum escape to fields of section header 0, and st_shndx escapes to a
+// parallel table (ELF gABI, "Special Section Indexes" and "Section Header").
+constexpr uint16_t kShnUndef = 0;
+constexpr uint16_t kShnAbs = 0xfff1;
+constexpr uint16_t kShnCommon = 0xfff2;
+constexpr uint16_t kShnXindex = 0xffff;
+constexpr uint16_t kPnXnum = 0xffff;
+constexpr uint32_t kShtSymtabShndx = 18;
+
 void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (size < 16) {
         out.error = "Truncated ELF header";
@@ -406,11 +418,92 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     bool hasIbt = false, hasShstk = false, hasBti = false, hasPac = false;
     uint64_t dynOffset = 0, dynSize = 0;
 
+    struct RawShdr {
+        uint32_t nameOff = 0;
+        uint32_t type = 0;
+        uint64_t flags = 0;
+        uint64_t addr = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint32_t link = 0;
+        uint32_t info = 0;
+        uint64_t addralign = 4;
+        uint64_t entsize = 0;
+    };
+
+    const uint64_t shdrSize = is64 ? 64 : 40;
+    const uint64_t phdrSize = is64 ? 56 : 32;
+
+    auto readShdr = [&](uint64_t index, RawShdr *sh) {
+        const uint64_t off = eShoff + index * eShentsize;
+        if (!r.inRange(off, shdrSize))
+            return false;
+        if (is64) {
+            r.u32(off, &sh->nameOff);
+            r.u32(off + 4, &sh->type);
+            r.u64(off + 8, &sh->flags);
+            r.u64(off + 16, &sh->addr);
+            r.u64(off + 24, &sh->offset);
+            r.u64(off + 32, &sh->size);
+            r.u32(off + 40, &sh->link);
+            r.u32(off + 44, &sh->info);
+            r.u64(off + 48, &sh->addralign);
+            r.u64(off + 56, &sh->entsize);
+        } else {
+            uint32_t flags32 = 0, addr32 = 0, off32 = 0, sz32 = 0, al32 = 4, ent32 = 0;
+            r.u32(off, &sh->nameOff);
+            r.u32(off + 4, &sh->type);
+            r.u32(off + 8, &flags32);
+            r.u32(off + 12, &addr32);
+            r.u32(off + 16, &off32);
+            r.u32(off + 20, &sz32);
+            r.u32(off + 24, &sh->link);
+            r.u32(off + 28, &sh->info);
+            r.u32(off + 32, &al32);
+            r.u32(off + 36, &ent32);
+            sh->flags = flags32;
+            sh->addr = addr32;
+            sh->offset = off32;
+            sh->size = sz32;
+            sh->addralign = al32;
+            sh->entsize = ent32;
+        }
+        return true;
+    };
+
+    // e_shentsize and e_phentsize are the strides the two header loops step by,
+    // so a stride below the architecture's real header size is not a harmless
+    // lie: at 0 every iteration re-reads header 0 and reports it up to 4096
+    // times over, and at any value under 64 (40 for ELF32) consecutive entries
+    // overlap, so no field read out of them is the field it claims to be.
+    // readelf -h reports exactly 64 and 56 on all of /usr/bin/ls, /usr/bin/bash,
+    // libQt6Gui, libstdc++ and libLLVM, and no linker emits anything else, so a
+    // short stride means the table is fiction and the table is dropped. That is
+    // deliberately not an out.error: the ELF header, the notes and the string
+    // scan all still hold, a parse that reports what it does know is worth more
+    // than a bare error line, and both tables are optional in a valid ELF
+    // anyway -- an ET_REL object carries no program headers and e_shoff 0 means
+    // no sections -- so every reader downstream already copes with an empty one.
+    const bool shdrStrideValid = (eShentsize >= shdrSize);
+    const bool phdrStrideValid = (ePhentsize >= phdrSize);
+
+    // Extended numbering parks the counts that outgrew the ELF header's 16-bit
+    // fields in section header 0, which is otherwise all zeroes: sh_size holds
+    // the real e_shnum, sh_link the real e_shstrndx and sh_info the real
+    // e_phnum. Header 0 has to be read here, ahead of the program header loop,
+    // because PN_XNUM is the case that moves the segment count into it.
+    RawShdr shdr0;
+    const bool haveShdr0 = shdrStrideValid && readShdr(0, &shdr0);
+
+    uint64_t phnum = ePhnum;
+    if (ePhnum == kPnXnum && haveShdr0)
+        phnum = shdr0.info;
+
     // Program Headers (Segments)
-    const uint16_t maxPh = std::min<uint16_t>(ePhnum, 512);
-    for (uint16_t i = 0; i < maxPh; ++i) {
-        const uint64_t off = ePhoff + static_cast<uint64_t>(i) * ePhentsize;
-        if (!r.inRange(off, is64 ? 56 : 32))
+    const uint64_t maxPh = phdrStrideValid ? std::min<uint64_t>(phnum, 512) : 0;
+    for (uint64_t i = 0; i < maxPh; ++i) {
+        const uint64_t off = ePhoff + i * ePhentsize;
+        if (!r.inRange(off, phdrSize))
             break;
         uint32_t pType = 0, pFlags = 0;
         uint64_t pOffset = 0, pVaddr = 0, pFilesz = 0, pMemsz = 0, pAlign = 4;
@@ -474,62 +567,49 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             parseElfNotesRegion(r, pOffset, pFilesz, is64 ? 8 : 4, out, hasIbt, hasShstk, hasBti, hasPac);
     }
 
-    // Section Headers
-    struct RawShdr {
-        uint32_t nameOff = 0;
-        uint32_t type = 0;
-        uint64_t flags = 0;
-        uint64_t addr = 0;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint32_t link = 0;
-        uint64_t addralign = 4;
-        uint64_t entsize = 0;
-    };
+    // Section Headers. A file with 65536 or more of them cannot say so in
+    // e_shnum, so it stores 0 there and the real count in sh_size of section
+    // header 0; ld -r and LTO links reach that. binview read the literal 0 and
+    // showed an empty section table, which also emptied the symbol list, since
+    // the symbol tables are found by walking the sections.
+    uint64_t shnum = eShnum;
+    if (eShnum == 0 && eShoff != 0 && haveShdr0)
+        shnum = shdr0.size;
+
+    // The resolved count is as much the file's claim as e_shnum was, so it gets
+    // the same 4096 cap, and on top of that only as many headers as fit between
+    // e_shoff and the end of the file. The loop below already stops at the
+    // first header that runs past EOF, so this second clamp is about what the
+    // count is used for before that: sh_size is 64 bits wide, and a file that
+    // claims 0xffffffffffffffff sections would otherwise hand that straight to
+    // QVector::reserve.
+    uint64_t shdrsThatFit = 0;
+    if (shdrStrideValid && size >= shdrSize && eShoff <= size - shdrSize)
+        shdrsThatFit = (size - shdrSize - eShoff) / eShentsize + 1;
+    const uint64_t maxSh = std::min<uint64_t>(std::min<uint64_t>(shnum, 4096), shdrsThatFit);
 
     QVector<RawShdr> rawSections;
-    const uint16_t maxSh = std::min<uint16_t>(eShnum, 4096);
-    rawSections.reserve(maxSh);
-    for (uint16_t i = 0; i < maxSh; ++i) {
-        const uint64_t off = eShoff + static_cast<uint64_t>(i) * eShentsize;
-        if (!r.inRange(off, is64 ? 64 : 40))
-            break;
+    rawSections.reserve(static_cast<qsizetype>(maxSh));
+    for (uint64_t i = 0; i < maxSh; ++i) {
         RawShdr sh;
-        if (is64) {
-            r.u32(off, &sh.nameOff);
-            r.u32(off + 4, &sh.type);
-            r.u64(off + 8, &sh.flags);
-            r.u64(off + 16, &sh.addr);
-            r.u64(off + 24, &sh.offset);
-            r.u64(off + 32, &sh.size);
-            r.u32(off + 40, &sh.link);
-            r.u64(off + 48, &sh.addralign);
-            r.u64(off + 56, &sh.entsize);
-        } else {
-            uint32_t flags32 = 0, addr32 = 0, off32 = 0, sz32 = 0, al32 = 4, ent32 = 0;
-            r.u32(off, &sh.nameOff);
-            r.u32(off + 4, &sh.type);
-            r.u32(off + 8, &flags32);
-            r.u32(off + 12, &addr32);
-            r.u32(off + 16, &off32);
-            r.u32(off + 20, &sz32);
-            r.u32(off + 24, &sh.link);
-            r.u32(off + 32, &al32);
-            r.u32(off + 36, &ent32);
-            sh.flags = flags32;
-            sh.addr = addr32;
-            sh.offset = off32;
-            sh.size = sz32;
-            sh.addralign = al32;
-            sh.entsize = ent32;
-        }
+        if (!readShdr(i, &sh))
+            break;
         rawSections.append(sh);
     }
 
+    // SHN_XINDEX in e_shstrndx is the same escape as a zero e_shnum: the index
+    // of the section name string table outgrew the header field and sits in
+    // sh_link of section header 0. The old bounds test (e_shstrndx < section
+    // count) rejected it silently, because 0xffff is never a real index, and
+    // every section in such a file came back named ".sec_N".
+    uint64_t shstrIndex = eShstrndx;
+    if (eShstrndx == kShnXindex && haveShdr0)
+        shstrIndex = shdr0.link;
+
     uint64_t shstrOffset = 0, shstrSize = 0;
-    if (eShstrndx < rawSections.size()) {
-        shstrOffset = rawSections[eShstrndx].offset;
-        shstrSize = rawSections[eShstrndx].size;
+    if (shstrIndex < static_cast<uint64_t>(rawSections.size())) {
+        shstrOffset = rawSections[static_cast<qsizetype>(shstrIndex)].offset;
+        shstrSize = rawSections[static_cast<qsizetype>(shstrIndex)].size;
     }
 
     bool hasSymtab = false;
@@ -628,6 +708,17 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     uint64_t symbolBudget = kMaxSymbolsPerFile;
     uint64_t nameByteBudget = kMaxSymbolNameBytes;
 
+    // A symbol whose st_shndx reads SHN_XINDEX keeps its real section index in
+    // a parallel SHT_SYMTAB_SHNDX table: one 32-bit index per symbol, in the
+    // section whose sh_link names the symbol table it belongs to. Mapping
+    // sh_link once beats scanning the section list again per symbol table,
+    // which at the 4096-section cap is 16.7M comparisons in the worst case.
+    QHash<uint32_t, int> shndxTableFor;
+    for (int i = 0; i < rawSections.size(); ++i) {
+        if (rawSections[i].type == kShtSymtabShndx)
+            shndxTableFor.insert(rawSections[i].link, i);
+    }
+
     for (int sIdx = 0; sIdx < rawSections.size(); ++sIdx) {
         if (symbolBudget == 0 || nameByteBudget == 0)
             break;
@@ -643,6 +734,16 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         const uint64_t count = std::min<uint64_t>(sh.size / entSize, symbolBudget);
         symbolBudget -= count;
         const bool isDyn = (sh.type == 11);
+
+        uint64_t shndxOffset = 0, shndxCount = 0;
+        const auto shndxIt = shndxTableFor.constFind(static_cast<uint32_t>(sIdx));
+        if (shndxIt != shndxTableFor.constEnd()) {
+            const auto &shndxSec = rawSections[*shndxIt];
+            if (r.inRange(shndxSec.offset, shndxSec.size)) {
+                shndxOffset = shndxSec.offset;
+                shndxCount = shndxSec.size / 4;
+            }
+        }
 
         for (uint64_t i = 0; i < count; ++i) {
             const uint64_t off = sh.offset + i * entSize;
@@ -693,15 +794,44 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             sym.binding = elfSymBinding(stInfo);
             sym.address = stValue;
             sym.size = stSize;
-            if (stShndx == 0) {
+
+            uint32_t secIndex = stShndx;
+            bool secIndexKnown = true;
+            if (stShndx == kShnXindex) {
+                uint32_t extended = 0;
+                if (i < shndxCount && r.u32(shndxOffset + i * 4, &extended))
+                    secIndex = extended;
+                else
+                    secIndexKnown = false;
+            }
+
+            if (secIndexKnown && secIndex == kShnUndef) {
                 sym.kind = "Import";
                 sym.section = "UND";
             } else {
                 sym.kind = (isDyn && (sym.binding == "GLOBAL" || sym.binding == "WEAK")) ? "Export" : "Symbol";
-                if (stShndx < out.sections.size())
-                    sym.section = out.sections[stShndx].name;
-                else
-                    sym.section = QString("0x%1").arg(stShndx, 0, 16);
+                if (!secIndexKnown) {
+                    // The file set the escape marker and then left out the
+                    // SHT_SYMTAB_SHNDX table that holds the real index, so the
+                    // section is not merely large, it is unknowable. Printing
+                    // the marker as an index, which is what the old raw-hex
+                    // branch did, names a section that cannot exist.
+                    sym.section = "UNKNOWN";
+                } else if (secIndex == kShnAbs) {
+                    // SHN_ABS is an absolute value no relocation moves and
+                    // SHN_COMMON an unplaced tentative definition; readelf
+                    // prints them as ABS and COM. Both arrive as reserved
+                    // indexes, so the raw-hex branch caught them and printed
+                    // "0xfff1" in the section column: libstdc++.so.6 alone has
+                    // 56 of them, one per GLIBCXX_* version definition.
+                    sym.section = "ABS";
+                } else if (secIndex == kShnCommon) {
+                    sym.section = "COMMON";
+                } else if (secIndex < static_cast<uint32_t>(out.sections.size())) {
+                    sym.section = out.sections[static_cast<qsizetype>(secIndex)].name;
+                } else {
+                    sym.section = QString("0x%1").arg(secIndex, 0, 16);
+                }
             }
 
             const QString dedupKey = sym.kind + ":" + sym.rawName + ":" + QString::number(sym.address);

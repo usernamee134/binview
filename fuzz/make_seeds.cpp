@@ -1,4 +1,4 @@
-// Writes the synthetic PE, Mach-O and ELF32 seeds into the fuzzing corpus and
+// Writes the synthetic PE, Mach-O and ELF seeds into the fuzzing corpus and
 // checks that each one still parses. Run by ./bin/fuzz; see
 // tests/synthetic_binaries.h for why these seeds are needed at all.
 
@@ -53,6 +53,17 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-rich.dylib"), synth::buildSyntheticMachO64Rich(false));
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-be.bin"), synth::buildSyntheticMachO64Rich(true));
     bad += !writeSeed(dir, QStringLiteral("synth-elf32"), synth::buildSyntheticElf32());
+
+    // Extended numbering is unreachable by mutation: it needs e_shnum 0 against
+    // a non-zero e_shoff, 0xffff in e_shstrndx and in e_phnum, and a section
+    // header 0 whose sh_size, sh_link and sh_info all agree with the rest of
+    // the file. This seed hands the fuzzer that shape to mutate from.
+    synth::ExtendedNumberingOptions ext;
+    ext.shnumInShdr0 = true;
+    ext.shstrndxInShdr0 = true;
+    ext.phnumInShdr0 = true;
+    bad += !writeSeed(dir, QStringLiteral("synth-elf64-xindex.so"),
+                      synth::buildExtendedNumberingElf64(ext));
 
     if (bad > 0) {
         std::fprintf(stderr, "    %d seed(s) no longer parse\n", bad);

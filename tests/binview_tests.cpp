@@ -249,6 +249,116 @@ private slots:
         QVERIFY2(unscored > 0, "the entropy budget never kicked in");
     }
 
+    void resolvesExtendedSectionCount() {
+        // 65536 or more sections do not fit in the 16-bit e_shnum, so such a
+        // file writes 0 there and the real count in sh_size of section header 0.
+        // Reading the literal 0 emptied the section table, and with it the
+        // symbol list, which is walked out of the sections.
+        ExtendedNumberingOptions opt;
+        opt.shnumInShdr0 = true;
+        const QByteArray e = buildExtendedNumberingElf64(opt);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e.constData()), e.size(), "xshnum.so");
+        QVERIFY(p.valid);
+        QCOMPARE(p.sections.size(), 6);
+        QCOMPARE(p.sections[5].name, QString(".text"));
+        QVERIFY2(!p.symbols.isEmpty(), "no sections means no symbol tables either");
+    }
+
+    void resolvesExtendedSectionNameTableIndex() {
+        // e_shstrndx = SHN_XINDEX puts the real index in sh_link of section
+        // header 0. The old bounds test (e_shstrndx < section count) threw the
+        // marker away without a word, so no section had a name to read from.
+        ExtendedNumberingOptions opt;
+        opt.shstrndxInShdr0 = true;
+        const QByteArray e = buildExtendedNumberingElf64(opt);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e.constData()), e.size(), "xshstrndx.so");
+        QVERIFY(p.valid);
+        QCOMPARE(p.sections.size(), 6);
+        QCOMPARE(p.sections[1].name, QString(".shstrtab"));
+        QCOMPARE(p.sections[3].name, QString(".symtab"));
+        QCOMPARE(p.sections[5].name, QString(".text"));
+    }
+
+    void resolvesExtendedProgramHeaderCount() {
+        // e_phnum = PN_XNUM puts the real count in sh_info of section header 0,
+        // which is why that header has to be read before the segment loop runs.
+        // Taking 0xffff literally walked on past the one real segment until the
+        // next header ran off the end of the file: 26 segments, 25 invented.
+        ExtendedNumberingOptions opt;
+        opt.phnumInShdr0 = true;
+        const QByteArray e = buildExtendedNumberingElf64(opt);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e.constData()), e.size(), "xphnum.so");
+        QVERIFY(p.valid);
+        QCOMPARE(p.segments.size(), 1);
+        QCOMPARE(p.segments[0].type, QString("PT_LOAD"));
+    }
+
+    void namesReservedSymbolSectionIndexes() {
+        // SHN_ABS, SHN_COMMON and SHN_XINDEX are markers, not section indexes,
+        // but all three fell through to the raw-hex branch and were printed as
+        // if they were: libstdc++.so.6 showed "0xfff1" for all 56 of its
+        // GLIBCXX_* version definitions, where readelf says ABS.
+        const QByteArray e = buildExtendedNumberingElf64();
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e.constData()), e.size(), "reserved.so");
+        QVERIFY(p.valid);
+
+        auto sectionOf = [](const ParsedBinary &b, const QString &raw) {
+            for (const auto &s : b.symbols) {
+                if (s.rawName == raw)
+                    return s.section;
+            }
+            return QString("<symbol missing>");
+        };
+        QCOMPARE(sectionOf(p, "text_sym"), QString(".text"));
+        QCOMPARE(sectionOf(p, "abs_marker"), QString("ABS"));
+        QCOMPARE(sectionOf(p, "common_marker"), QString("COMMON"));
+        // SHN_XINDEX resolves through the parallel SHT_SYMTAB_SHNDX table.
+        QCOMPARE(sectionOf(p, "xindex_sym"), QString(".text"));
+
+        // Same file without that table: the index is unknowable, and saying so
+        // beats printing the marker as though it were the answer.
+        ExtendedNumberingOptions bare;
+        bare.withSymtabShndx = false;
+        const QByteArray e2 = buildExtendedNumberingElf64(bare);
+        const auto p2 = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e2.constData()), e2.size(), "noshndx.so");
+        QVERIFY(p2.valid);
+        QCOMPARE(sectionOf(p2, "xindex_sym"), QString("UNKNOWN"));
+    }
+
+    void dropsHeaderTablesWithImpossibleStride() {
+        // Both header loops step by the stride the file names, so e_shentsize 0
+        // makes all 4096 iterations re-read header 0 and report it 4096 times.
+        // A stride below the real header size is impossible, so the table goes.
+        ExtendedNumberingOptions shortSh;
+        shortSh.shentsize = 0;
+        shortSh.forcedShnum = 4096;
+        const QByteArray e = buildExtendedNumberingElf64(shortSh);
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e.constData()), e.size(), "stride.so");
+        QVERIFY(p.valid);
+        QVERIFY2(p.sections.isEmpty(),
+                 qPrintable(QString("section table kept with a zero stride: %1 entries")
+                                .arg(p.sections.size())));
+
+        ExtendedNumberingOptions shortPh;
+        shortPh.phentsize = 0;
+        shortPh.forcedPhnum = 512;
+        const QByteArray e2 = buildExtendedNumberingElf64(shortPh);
+        const auto p2 = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(e2.constData()), e2.size(), "stride2.so");
+        QVERIFY(p2.valid);
+        QVERIFY2(p2.segments.isEmpty(),
+                 qPrintable(QString("segment table kept with a zero stride: %1 entries")
+                                .arg(p2.segments.size())));
+        // Only the broken table is dropped; the sections are still read.
+        QCOMPARE(p2.sections.size(), 6);
+    }
+
     void themeAndTranslatorWork() {
         QTemporaryDir dir;
         Theme fallback(dir.path());

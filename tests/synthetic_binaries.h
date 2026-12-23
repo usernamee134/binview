@@ -424,4 +424,128 @@ inline QByteArray buildSectionEntropyBombElf64(int payloadBytes = 1024 * 1024,
     return e;
 }
 
+// Which escape buildExtendedNumberingElf64 writes into the ELF header. A file
+// with 65536 or more sections cannot say so in the 16-bit e_shnum, so it writes
+// 0 there and the real count in sh_size of section header 0; e_shstrndx and
+// e_phnum escape into sh_link and sh_info of the same header. Each escape is a
+// separate branch in the parser, so each gets its own flag: a fixture that used
+// all three at once would not say which of them regressed.
+struct ExtendedNumberingOptions {
+    bool shnumInShdr0 = false;    // e_shnum = 0, real count in sh_size
+    bool shstrndxInShdr0 = false; // e_shstrndx = SHN_XINDEX, real index in sh_link
+    bool phnumInShdr0 = false;    // e_phnum = PN_XNUM, real count in sh_info
+    bool withSymtabShndx = true;  // emit the SHT_SYMTAB_SHNDX table at all
+    uint16_t shentsize = 64;      // a stride under 64 (56 for segments) is
+    uint16_t phentsize = 56;      // impossible: entries would overlap
+    uint16_t forcedShnum = 0;     // non-zero overrides the header count, to show
+    uint16_t forcedPhnum = 0;     // what a zero stride costs: one header, n times
+};
+
+// ELF64 built around extended numbering and the reserved section indexes.
+// Section 5 is .text and .symtab holds one symbol per case the section column
+// has to render: a plain index, SHN_ABS, SHN_COMMON, and SHN_XINDEX resolved
+// through the parallel SHT_SYMTAB_SHNDX table at section 4.
+inline QByteArray buildExtendedNumberingElf64(const ExtendedNumberingOptions &opt = {}) {
+    const QByteArray shstr("\0.shstrtab\0.strtab\0.symtab\0.symtab_shndx\0.text\0", 47);
+    const QByteArray str("\0text_sym\0abs_marker\0common_marker\0xindex_sym\0", 46);
+
+    const int phoff = 0x40;
+    const int shstrOff = 0x100;
+    const int strOff = 0x140;
+    const int symOff = 0x180;
+    const int shndxOff = 0x280;
+    const int textOff = 0x300;
+    const int shoff = 0x400;
+    const int nsyms = 5;
+    const int nsec = 6;
+
+    QByteArray e(0x600, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 2; // ELFCLASS64
+    e[5] = 1; // ELFDATA2LSB
+    e[6] = 1; // EV_CURRENT
+
+    putU16(e, 16, 3);    // ET_DYN
+    putU16(e, 18, 0x3e); // EM_X86_64
+    putU32(e, 20, 1);    // EV_CURRENT
+    putU64(e, 24, 0x1000); // e_entry
+    putU64(e, 32, static_cast<uint64_t>(phoff));
+    putU64(e, 40, static_cast<uint64_t>(shoff));
+    putU16(e, 52, 64);   // e_ehsize
+    putU16(e, 54, opt.phentsize);
+    putU16(e, 56, opt.forcedPhnum != 0 ? opt.forcedPhnum
+                                       : static_cast<uint16_t>(opt.phnumInShdr0 ? 0xffff : 1));
+    putU16(e, 58, opt.shentsize);
+    putU16(e, 60, opt.forcedShnum != 0 ? opt.forcedShnum
+                                       : static_cast<uint16_t>(opt.shnumInShdr0 ? 0 : nsec));
+    putU16(e, 62, static_cast<uint16_t>(opt.shstrndxInShdr0 ? 0xffff : 1));
+
+    // One PT_LOAD covering the whole file.
+    putU32(e, phoff, 1);
+    putU32(e, phoff + 4, 5); // R-X
+    putU64(e, phoff + 8, 0);
+    putU64(e, phoff + 16, 0);
+    putU64(e, phoff + 32, 0x600);
+    putU64(e, phoff + 40, 0x600);
+    putU64(e, phoff + 48, 0x1000);
+
+    auto shdr = [&](int i, uint32_t name, uint32_t type, uint64_t flags, uint64_t addr,
+                    uint64_t off, uint64_t sz, uint32_t link, uint32_t info,
+                    uint64_t align, uint64_t entsize) {
+        const int b = shoff + i * 64;
+        putU32(e, b, name);
+        putU32(e, b + 4, type);
+        putU64(e, b + 8, flags);
+        putU64(e, b + 16, addr);
+        putU64(e, b + 24, off);
+        putU64(e, b + 32, sz);
+        putU32(e, b + 40, link);
+        putU32(e, b + 44, info);
+        putU64(e, b + 48, align);
+        putU64(e, b + 56, entsize);
+    };
+
+    // Section header 0 is the null entry, and the escapes ride in the fields a
+    // null entry leaves at zero.
+    shdr(0, 0, 0, 0, 0, 0,
+         opt.shnumInShdr0 ? static_cast<uint64_t>(nsec) : 0,
+         opt.shstrndxInShdr0 ? 1u : 0u,
+         opt.phnumInShdr0 ? 1u : 0u,
+         0, 0);
+    shdr(1, 1, 3, 0, 0, shstrOff, static_cast<uint64_t>(shstr.size()), 0, 0, 1, 0);
+    shdr(2, 11, 3, 0, 0, strOff, static_cast<uint64_t>(str.size()), 0, 0, 1, 0);
+    shdr(3, 19, 2, 0, 0, symOff, nsyms * 24, 2, 1, 8, 24); // SHT_SYMTAB, sh_link -> .strtab
+    // Without the parallel table the file still sets SHN_XINDEX on a symbol and
+    // then leaves the real index nowhere. Blanking the header to SHT_NULL says
+    // that without moving .text off index 5.
+    if (opt.withSymtabShndx)
+        shdr(4, 27, 18, 0, 0, shndxOff, nsyms * 4, 3, 0, 4, 4); // SHT_SYMTAB_SHNDX
+    else
+        shdr(4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    shdr(5, 41, 1, 0x6, 0x1000, textOff, 0x40, 0, 0, 16, 0); // SHF_ALLOC | SHF_EXECINSTR
+
+    std::memcpy(e.data() + shstrOff, shstr.constData(), static_cast<size_t>(shstr.size()));
+    std::memcpy(e.data() + strOff, str.constData(), static_cast<size_t>(str.size()));
+
+    auto sym = [&](int i, uint32_t name, uint8_t info, uint16_t shndx,
+                   uint64_t value, uint64_t sz) {
+        const int b = symOff + i * 24;
+        putU32(e, b, name);
+        e[b + 4] = static_cast<char>(info);
+        putU16(e, b + 6, shndx);
+        putU64(e, b + 8, value);
+        putU64(e, b + 16, sz);
+    };
+    // Symbol 0 is the reserved null entry.
+    sym(1, 1, 0x12, 5, 0x1000, 0x20);       // GLOBAL FUNC in .text
+    sym(2, 10, 0x11, 0xfff1, 0x2000, 4);    // SHN_ABS
+    sym(3, 21, 0x11, 0xfff2, 8, 16);        // SHN_COMMON (st_value is an alignment)
+    sym(4, 35, 0x12, 0xffff, 0x1100, 0x10); // SHN_XINDEX -> .text via the table below
+    putU32(e, shndxOff + 4 * 4, 5);
+
+    for (int i = 0; i < 0x40; ++i)
+        e[textOff + i] = static_cast<char>(0x90 + (i & 0x0f));
+    return e;
+}
+
 } // namespace synth
