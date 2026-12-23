@@ -151,6 +151,114 @@ private slots:
         QCOMPARE(parsed.segments.size(), 1);
     }
 
+    void parsesSynthetic32BitMachO() {
+        const QByteArray m = buildSyntheticMachO32();
+        const auto p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size(), "hello32.macho");
+        QVERIFY2(p.valid, qPrintable(p.error));
+        QCOMPARE(p.format, QString("Mach-O 32"));
+        QCOMPARE(p.architecture, QString("x86"));
+        QCOMPARE(p.fileType, QString("Mach-O Executable"));
+        QCOMPARE(p.imageBase, static_cast<uint64_t>(0x1000));
+
+        // Every one of these came from a struct whose layout differs from the
+        // 64-bit one, so the 64-bit reader finds no load command here at all.
+        QCOMPARE(p.segments.size(), 1);
+        QCOMPARE(p.segments.at(0).type, QString("__TEXT"));
+        QCOMPARE(p.segments.at(0).memSize, static_cast<uint64_t>(0x1000));
+        QCOMPARE(p.segments.at(0).fileSize, static_cast<uint64_t>(0x200));
+        QCOMPARE(p.segments.at(0).permissions(), QString("R-X"));
+        QCOMPARE(p.sections.size(), 1);
+        QCOMPARE(p.sections.at(0).name, QString("__text"));
+        QCOMPARE(p.sections.at(0).type, QString("__TEXT"));
+        QCOMPARE(p.sections.at(0).virtualAddress, static_cast<uint64_t>(0x1100));
+        QCOMPARE(p.sections.at(0).virtualSize, static_cast<uint64_t>(0x80));
+        QCOMPARE(p.sections.at(0).fileOffset, static_cast<uint64_t>(0x100));
+    }
+
+    void parsesFatUniversalMachOAndPrefersNativeSlice() {
+        const QByteArray f = buildSyntheticMachOFat();
+        const auto p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(f.constData()), f.size(), "universal.bin");
+        QVERIFY2(p.valid, qPrintable(p.error));
+        QCOMPARE(p.format, QString("Mach-O 64 Universal"));
+
+        // The x86-64 slice is the second entry in the table and the ARM64 one
+        // the first, so reporting x86-64 is what tells the preference order
+        // apart from "the first slice wins".
+        QCOMPARE(p.architecture, QString("x86-64"));
+        QCOMPARE(p.fileType, QString("Mach-O Dynamic Library (.dylib)"));
+        QCOMPARE(p.imageBase, static_cast<uint64_t>(0x100000000ULL));
+        QCOMPARE(p.entryPoint, static_cast<uint64_t>(0x100000100ULL));
+        QVERIFY(p.neededLibraries.contains("/usr/lib/libSystem.B.dylib"));
+
+        // A slice is a copy of a thin image, so its own file offsets start from
+        // zero at the slice. This one sits at 0x2000, and the report has to
+        // point at where the bytes really are: the hex pane addresses the file.
+        QCOMPARE(p.segments.size(), 1);
+        QCOMPARE(p.segments.at(0).fileOffset, static_cast<uint64_t>(0x2000));
+        QCOMPARE(p.sections.size(), 2);
+        QCOMPARE(p.sections.at(0).name, QString("__text"));
+        QCOMPARE(p.sections.at(0).fileOffset, static_cast<uint64_t>(0x2100));
+        QCOMPARE(p.sections.at(1).name, QString("__cstring"));
+        QCOMPARE(p.sections.at(1).fileOffset, static_cast<uint64_t>(0x2200));
+
+        // The container itself only survives in the format and in this note, so
+        // the note is where the architecture list has to be.
+        QString note;
+        for (const auto &finding : p.findings) {
+            if (finding.title.startsWith("Universal binary"))
+                note = finding.title + " | " + finding.detail;
+        }
+        QVERIFY2(!note.isEmpty(), "no universal-binary note in the report");
+        QVERIFY2(note.contains("ARM64"), qPrintable(note));
+        QVERIFY2(note.contains("x86-64"), qPrintable(note));
+        QVERIFY2(note.contains("0x2000"), qPrintable(note));
+    }
+
+    void parsesFatArch64UniversalMachO() {
+        // Same two slices as above in a FAT_MAGIC_64 container. Striding the
+        // table by 20 bytes instead of 32 puts the second entry twelve bytes
+        // short of where it is, so the x86-64 slice is never seen at all and
+        // the report quietly falls back to the ARM64 one.
+        const QByteArray f = buildSyntheticMachOFat64();
+        const auto p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(f.constData()), f.size(), "universal64.bin");
+        QVERIFY2(p.valid, qPrintable(p.error));
+        QCOMPARE(p.format, QString("Mach-O 64 Universal"));
+        QCOMPARE(p.architecture, QString("x86-64"));
+        QCOMPARE(p.sections.size(), 2);
+        QCOMPARE(p.sections.at(0).fileOffset, static_cast<uint64_t>(0x2100));
+        QCOMPARE(p.segments.at(0).fileOffset, static_cast<uint64_t>(0x2000));
+    }
+
+    void rejectsHostileFatMachOHeaders() {
+        // Four fictional slices: one a gigabyte past the end of a 256-byte
+        // file, one pointing at the container's own header, one whose offset
+        // and size are both in range but which holds no Mach-O magic, and one
+        // that carries a real mach_header_64 at an offset inside the file but
+        // declares a length sixteen times the size of the file. The second is
+        // why a slice is never re-entered as a container -- at offset 0 it is
+        // the fat file itself -- and the last is why the declared length is
+        // checked and not just the offset.
+        const QByteArray hostile = buildHostileMachOFat();
+        const auto p = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(hostile.constData()), hostile.size(), "hostile.fat");
+        QVERIFY(!p.valid);
+        // The magic was the only trustworthy thing in the file, so it is the
+        // only thing the report claims.
+        QCOMPARE(p.format, QString("Mach-O Universal"));
+        QVERIFY2(p.error.contains("universal"), qPrintable(p.error));
+        QVERIFY(p.sections.isEmpty());
+        QVERIFY(p.segments.isEmpty());
+
+        // A Java class file opens with the same four bytes and is not a Mach-O.
+        // Reporting it as a broken universal binary would be a worse answer
+        // than reporting it as what binview cannot parse: raw bytes.
+        const QByteArray klass = buildJavaClassFile();
+        const auto j = BinaryParser::parseMemory(
+            reinterpret_cast<const uint8_t *>(klass.constData()), klass.size(), "Main.class");
+        QVERIFY(j.valid);
+        QCOMPARE(j.format, QString("Raw"));
+    }
+
     void handlesMalformedAndTruncatedInputsSafely() {
         const QByteArray tinyElf("\x7f""ELF\x02\x01\x01\x00", 8);
         const auto p1 = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(tinyElf.constData()), tinyElf.size());

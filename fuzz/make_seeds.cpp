@@ -1,6 +1,7 @@
 // Writes the synthetic PE, Mach-O and ELF32 seeds into the fuzzing corpus and
-// checks that each one still parses. Run by ./bin/fuzz; see
-// tests/synthetic_binaries.h for why these seeds are needed at all.
+// checks that each one still parses, plus two the parser has to turn away. Run
+// by ./bin/fuzz; see tests/synthetic_binaries.h for why these seeds are needed
+// at all.
 
 #include "binaryparser.h"
 #include "synthetic_binaries.h"
@@ -52,7 +53,19 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-macho64.bin"), synth::buildSyntheticMachO64());
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-rich.dylib"), synth::buildSyntheticMachO64Rich(false));
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-be.bin"), synth::buildSyntheticMachO64Rich(true));
+    bad += !writeSeed(dir, QStringLiteral("synth-macho32.bin"), synth::buildSyntheticMachO32());
+    bad += !writeSeed(dir, QStringLiteral("synth-macho-fat.bin"), synth::buildSyntheticMachOFat());
+    bad += !writeSeed(dir, QStringLiteral("synth-macho-fat64.bin"), synth::buildSyntheticMachOFat64());
     bad += !writeSeed(dir, QStringLiteral("synth-elf32"), synth::buildSyntheticElf32());
+
+    // Two seeds whose result is deliberately not counted. The hostile fat
+    // header has to be refused outright, so it can never satisfy writeSeed, and
+    // the class file has to come back as raw bytes rather than as a universal
+    // binary, which writeSeed cannot tell apart from a real parse. Both are
+    // here because the code that turns them away is unreachable without a seed
+    // of this shape.
+    writeSeed(dir, QStringLiteral("hostile-macho-fat.bin"), synth::buildHostileMachOFat());
+    writeSeed(dir, QStringLiteral("java-class.class"), synth::buildJavaClassFile());
 
     if (bad > 0) {
         std::fprintf(stderr, "    %d seed(s) no longer parse\n", bad);

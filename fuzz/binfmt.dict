@@ -9,7 +9,9 @@ mz="MZ"
 macho64_le="\xcf\xfa\xed\xfe"
 macho64_be="\xfe\xed\xfa\xcf"
 macho32_le="\xce\xfa\xed\xfe"
+macho32_be="\xfe\xed\xfa\xce"
 macho_fat="\xca\xfe\xba\xbe"
+macho_fat64="\xca\xfe\xba\xbf"
 
 # --- ELF identification bytes ---
 elf64_le="\x02\x01\x01\x00"
@@ -86,6 +88,7 @@ dbg_type_ex_dllchar="\x14\x00\x00\x00"
 
 # --- Mach-O load commands ---
 lc_segment_64="\x19\x00\x00\x00"
+lc_segment="\x01\x00\x00\x00"
 lc_load_dylib="\x0c\x00\x00\x00"
 lc_main="\x28\x00\x00\x80"
 lc_rpath="\x1c\x00\x00\x80"
@@ -97,3 +100,7 @@ sect_text="__text"
 sect_cstring="__cstring"
 cpu_x86_64="\x07\x00\x00\x01"
 cpu_arm64="\x0c\x00\x00\x01"
+# The fat_arch table is big-endian whatever the slices in it are, so a cputype
+# there is byte-reversed against the one in the slice's own mach_header.
+cpu_x86_64_be="\x01\x00\x00\x07"
+cpu_arm64_be="\x01\x00\x00\x0c"
