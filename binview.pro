@@ -4,6 +4,9 @@ CONFIG += c++17 release
 TARGET = binview
 TEMPLATE = app
 
+QMAKE_CXXFLAGS += -fstack-protector-strong -fcf-protection=full -D_FORTIFY_SOURCE=3
+QMAKE_LFLAGS += -Wl,-z,relro,-z,now
+
 HEADERS += \
     src/binaryparser.h \
     src/backend.h \

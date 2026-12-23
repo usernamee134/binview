@@ -8,10 +8,17 @@ ColumnLayout {
     spacing: 0
 
     property int selectedRow: 0
+    property bool showVaColumn: false
+    property var inspectorData: backend.loaded ? backend.inspectOffset(selectedRow * 16) : ({})
 
     function focusGoto() {
         gotoField.forceActiveFocus()
         gotoField.selectAll()
+    }
+
+    function focusSearch() {
+        searchField.forceActiveFocus()
+        searchField.selectAll()
     }
 
     Connections {
@@ -20,9 +27,13 @@ ColumnLayout {
             root.selectedRow = row
             hexList.positionViewAtIndex(row, ListView.Center)
         }
+        function onBinaryChanged() {
+            root.selectedRow = 0
+            root.inspectorData = backend.loaded ? backend.inspectOffset(0) : ({})
+        }
     }
 
-    // Navigation & copy toolbar.
+    // Navigation, byte search & copy toolbar.
     Rectangle {
         Layout.fillWidth: true
         height: 58
@@ -36,8 +47,8 @@ ColumnLayout {
 
             TextField {
                 id: gotoField
-                Layout.preferredWidth: 250
-                placeholderText: qsTr("Go to offset or VA (e.g. 0x1000)")
+                Layout.preferredWidth: 190
+                placeholderText: qsTr("Go to offset / VA")
                 font.family: "monospace"
                 font.pixelSize: 12
                 Material.roundedScale: theme.radius
@@ -47,8 +58,8 @@ ColumnLayout {
             Button {
                 text: qsTr("Go")
                 implicitHeight: 32
-                leftPadding: 12
-                rightPadding: 12
+                leftPadding: 10
+                rightPadding: 10
                 Material.roundedScale: Math.min(4, theme.radius)
                 background: Rectangle {
                     radius: Math.min(4, theme.radius)
@@ -67,46 +78,83 @@ ColumnLayout {
                 onClicked: backend.jumpToAddress(gotoField.text)
             }
 
-            // Quick section jump pills.
-            Flickable {
-                Layout.fillWidth: true
-                height: 30
-                contentWidth: secChips.implicitWidth
-                clip: true
+            Rectangle { width: 1; height: 22; color: "#2a2a36" }
 
-                RowLayout {
-                    id: secChips
-                    height: parent.height
-                    spacing: 4
+            TextField {
+                id: searchField
+                Layout.preferredWidth: 210
+                placeholderText: qsTr("Find hex (7f 45 ??) or text")
+                font.family: "monospace"
+                font.pixelSize: 12
+                Material.roundedScale: theme.radius
+                onAccepted: backend.searchHex(text, false)
+            }
 
-                    Repeater {
-                        model: backend.sections
-                        delegate: Button {
-                            required property var modelData
-                            visible: Number(modelData.fileSize) > 0 && modelData.name !== "(null)"
-                            text: modelData.name
-                            implicitHeight: 26
-                            leftPadding: 8
-                            rightPadding: 8
-                            Material.roundedScale: Math.min(4, theme.radius)
-                            background: Rectangle {
-                                radius: Math.min(4, theme.radius)
-                                color: parent.hovered ? "#2a2a36" : "#1d1d26"
-                                border.width: 1
-                                border.color: "#2f2f3d"
-                            }
-                            contentItem: Label {
-                                text: parent.text
-                                font.pixelSize: 10
-                                font.family: "monospace"
-                                color: "#c8c8d8"
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                            onClicked: backend.jumpToOffset(modelData.offset)
-                        }
-                    }
+            Button {
+                text: "↑"
+                implicitWidth: 30
+                implicitHeight: 32
+                Material.roundedScale: Math.min(4, theme.radius)
+                background: Rectangle {
+                    radius: Math.min(4, theme.radius)
+                    color: parent.hovered ? "#2c2c38" : "#20202a"
+                    border.width: 1
+                    border.color: "#323242"
                 }
+                contentItem: Label {
+                    text: parent.text
+                    font.pixelSize: 13
+                    color: "#e2e2ec"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                onClicked: backend.searchHex(searchField.text, true)
+            }
+
+            Button {
+                text: "↓"
+                implicitWidth: 30
+                implicitHeight: 32
+                Material.roundedScale: Math.min(4, theme.radius)
+                background: Rectangle {
+                    radius: Math.min(4, theme.radius)
+                    color: parent.hovered ? "#2c2c38" : "#20202a"
+                    border.width: 1
+                    border.color: "#323242"
+                }
+                contentItem: Label {
+                    text: parent.text
+                    font.pixelSize: 13
+                    color: "#e2e2ec"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                onClicked: backend.searchHex(searchField.text, false)
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Button {
+                text: root.showVaColumn ? "VA" : "Offset"
+                implicitHeight: 30
+                leftPadding: 10
+                rightPadding: 10
+                Material.roundedScale: Math.min(4, theme.radius)
+                background: Rectangle {
+                    radius: Math.min(4, theme.radius)
+                    color: root.showVaColumn ? theme.accent : "#20202a"
+                    border.width: 1
+                    border.color: root.showVaColumn ? theme.accent : "#323242"
+                }
+                contentItem: Label {
+                    text: parent.text
+                    font.pixelSize: 11
+                    font.bold: root.showVaColumn
+                    color: root.showVaColumn ? theme.accentForeground : "#dcdce8"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                onClicked: root.showVaColumn = !root.showVaColumn
             }
 
             Repeater {
@@ -141,90 +189,235 @@ ColumnLayout {
         }
     }
 
-    // Column header.
+    // Quick section jump strip.
     Rectangle {
         Layout.fillWidth: true
-        height: 28
-        color: "#191920"
+        height: 34
+        color: "#111116"
+        visible: backend.sections.length > 0
 
-        RowLayout {
+        Flickable {
             anchors.fill: parent
             anchors.leftMargin: 16
             anchors.rightMargin: 16
-            spacing: 16
+            contentWidth: secChips.implicitWidth
+            clip: true
 
-            Label { Layout.preferredWidth: 84; text: "OFFSET"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-            Label { Layout.preferredWidth: 410; text: "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-            Label { Layout.preferredWidth: 160; text: "ASCII"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-            Label { Layout.fillWidth: true; text: "SECTION"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+            RowLayout {
+                id: secChips
+                height: parent.height
+                spacing: 4
+
+                Repeater {
+                    model: backend.sections
+                    delegate: Button {
+                        required property var modelData
+                        visible: Number(modelData.fileSize) > 0 && modelData.name !== "(null)"
+                        text: modelData.name
+                        implicitHeight: 24
+                        leftPadding: 8
+                        rightPadding: 8
+                        Material.roundedScale: Math.min(4, theme.radius)
+                        background: Rectangle {
+                            radius: Math.min(4, theme.radius)
+                            color: parent.hovered ? "#2a2a36" : "#1b1b24"
+                            border.width: 1
+                            border.color: "#2b2b39"
+                        }
+                        contentItem: Label {
+                            text: parent.text
+                            font.pixelSize: 10
+                            font.family: "monospace"
+                            color: "#c4c4d4"
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        onClicked: backend.jumpToOffset(modelData.offset)
+                    }
+                }
+            }
         }
     }
 
-    // Virtualized mmap hex ListView.
-    ListView {
-        id: hexList
+    // Split workspace: virtualized mmap Hex ListView + Data Inspector sidebar.
+    RowLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        clip: true
-        model: backend.hexModel
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        spacing: 0
 
-        delegate: Rectangle {
-            required property int index
-            required property string offsetHex
-            required property string hexBytes
-            required property string asciiText
-            required property string sectionName
-            required property bool highlighted
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
 
-            property bool isCurrent: index === root.selectedRow || highlighted
+            // Column header.
+            Rectangle {
+                Layout.fillWidth: true
+                height: 28
+                color: "#191920"
 
-            width: ListView.view.width
-            height: 24
-            color: isCurrent ? "#262317" : ((index % 2 === 0) ? "#0f0f14" : "#121218")
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 14
 
-            MouseArea {
-                anchors.fill: parent
-                onClicked: root.selectedRow = index
+                    Label { Layout.preferredWidth: 84; text: root.showVaColumn ? "VADDR" : "OFFSET"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { Layout.preferredWidth: 396; text: "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { Layout.preferredWidth: 145; text: "ASCII"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { Layout.fillWidth: true; text: "SECTION"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                }
             }
 
-            RowLayout {
+            ListView {
+                id: hexList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: backend.hexModel
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                delegate: Rectangle {
+                    required property int index
+                    required property string offsetHex
+                    required property string vaHex
+                    required property string hexBytes
+                    required property string asciiText
+                    required property string sectionName
+                    required property bool highlighted
+
+                    property bool isCurrent: index === root.selectedRow || highlighted
+
+                    width: ListView.view.width
+                    height: 24
+                    color: isCurrent ? "#262317" : ((index % 2 === 0) ? "#0f0f14" : "#121218")
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: root.selectedRow = index
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 16
+                        anchors.rightMargin: 16
+                        spacing: 14
+
+                        Label {
+                            Layout.preferredWidth: 84
+                            text: root.showVaColumn ? vaHex : offsetHex
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            color: isCurrent ? theme.accent : "#8098c0"
+                        }
+
+                        Label {
+                            Layout.preferredWidth: 396
+                            text: hexBytes
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            color: isCurrent ? "#f8f8fc" : "#d8d8e4"
+                        }
+
+                        Label {
+                            Layout.preferredWidth: 145
+                            text: asciiText
+                            font.pixelSize: 12
+                            font.family: "monospace"
+                            color: "#9ad6a8"
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: sectionName
+                            font.pixelSize: 11
+                            font.family: "monospace"
+                            color: "#7f7f94"
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right sidebar: Live Data Inspector for selected row offset.
+        Rectangle {
+            Layout.preferredWidth: 270
+            Layout.fillHeight: true
+            color: "#15151b"
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                width: 1
+                color: "#252530"
+            }
+
+            ScrollView {
                 anchors.fill: parent
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                spacing: 16
+                anchors.leftMargin: 1
+                contentWidth: availableWidth
+                clip: true
 
-                Label {
-                    Layout.preferredWidth: 84
-                    text: offsetHex
-                    font.pixelSize: 12
-                    font.family: "monospace"
-                    color: isCurrent ? theme.accent : "#8098c0"
-                }
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
 
-                Label {
-                    Layout.preferredWidth: 410
-                    text: hexBytes
-                    font.pixelSize: 12
-                    font.family: "monospace"
-                    color: isCurrent ? "#f8f8fc" : "#d8d8e4"
-                }
+                    Item { height: 4 }
 
-                Label {
-                    Layout.preferredWidth: 160
-                    text: asciiText
-                    font.pixelSize: 12
-                    font.family: "monospace"
-                    color: "#9ad6a8"
-                }
+                    Label {
+                        Layout.leftMargin: 14
+                        Layout.rightMargin: 14
+                        text: qsTr("Data Inspector")
+                        font.pixelSize: 13
+                        font.bold: true
+                        color: theme.accent
+                    }
 
-                Label {
-                    Layout.fillWidth: true
-                    text: sectionName
-                    font.pixelSize: 11
-                    font.family: "monospace"
-                    color: "#7f7f94"
-                    elide: Text.ElideRight
+                    Repeater {
+                        model: [
+                            { k: "Offset", v: root.inspectorData.offsetHex || "—" },
+                            { k: "VA", v: root.inspectorData.vaHex || "—" },
+                            { k: "Section", v: root.inspectorData.section || "—" },
+                            { k: "uint8 / int8", v: (root.inspectorData.u8 || "—") + " / " + (root.inspectorData.i8 || "—") },
+                            { k: "Binary", v: root.inspectorData.bin8 || "—" },
+                            { k: "uint16 (LE)", v: root.inspectorData.u16LE || "—" },
+                            { k: "int16 (LE)", v: root.inspectorData.i16LE || "—" },
+                            { k: "uint16 (BE)", v: root.inspectorData.u16BE || "—" },
+                            { k: "uint32 (LE)", v: root.inspectorData.u32LE || "—" },
+                            { k: "int32 (LE)", v: root.inspectorData.i32LE || "—" },
+                            { k: "uint32 (BE)", v: root.inspectorData.u32BE || "—" },
+                            { k: "float32 (LE)", v: root.inspectorData.f32LE || "—" },
+                            { k: "uint64 (LE)", v: root.inspectorData.u64LE || "—" },
+                            { k: "int64 (LE)", v: root.inspectorData.i64LE || "—" },
+                            { k: "uint64 (BE)", v: root.inspectorData.u64BE || "—" },
+                            { k: "float64 (LE)", v: root.inspectorData.f64LE || "—" }
+                        ]
+                        delegate: ColumnLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 14
+                            Layout.rightMargin: 14
+                            spacing: 1
+
+                            Label {
+                                text: modelData.k
+                                font.pixelSize: 10
+                                color: "#858598"
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.v
+                                font.pixelSize: 12
+                                font.family: "monospace"
+                                color: "#e4e4ee"
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+
+                    Item { height: 12 }
                 }
             }
         }

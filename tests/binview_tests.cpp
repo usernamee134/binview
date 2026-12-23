@@ -40,6 +40,7 @@ QByteArray buildSyntheticPe64() {
     std::memcpy(pe.data() + 0x80, "PE\0\0", 4);
     putU16(pe, 0x84, 0x8664); // x86-64
     putU16(pe, 0x86, 2);      // NumberOfSections
+    putU32(pe, 0x88, 1700000000u); // TimeDateStamp (2023-11-14 22:13:20 UTC)
     putU16(pe, 0x94, 0xf0);   // SizeOfOptionalHeader (240 for PE32+)
     putU16(pe, 0x96, 0x0022); // Executable | LargeAddressAware
 
@@ -159,10 +160,13 @@ private slots:
         QCOMPARE(backend.hexModel()->formatSlice(0, 4, "python"), QString("b\"\\x7f\\x45\\x4c\\x46\""));
         QVERIFY(backend.hexModel()->formatSlice(0, 4, "c").contains("0x7f, 0x45, 0x4c, 0x46"));
 
-        // Verify Intel CET (IBT + SHSTK) parsing on /usr/bin/ls when present.
+        // Verify Intel CET (IBT + SHSTK), Build ID, ABI tag, and PIE Image Base on /usr/bin/ls.
         if (QFile::exists("/usr/bin/ls")) {
             Backend lsBackend;
             QVERIFY(lsBackend.openFile("/usr/bin/ls"));
+            QCOMPARE(lsBackend.parsed().imageBase, static_cast<uint64_t>(0));
+            QVERIFY(!lsBackend.parsed().buildId.isEmpty());
+            QVERIFY(lsBackend.parsed().abiTag.startsWith("Linux"));
             bool sawIbt = false, sawShstk = false;
             for (const auto &m : lsBackend.parsed().mitigations) {
                 if (m.name == "CET: IBT") sawIbt = true;
@@ -171,6 +175,11 @@ private slots:
             QVERIFY(sawIbt);
             QVERIFY(sawShstk);
         }
+
+        // Verify C++ symbol demangling.
+        QCOMPARE(BinaryParser::demangleSymbol("_ZN12BinaryParser14shannonEntropyEPKhm"),
+                 QString("BinaryParser::shannonEntropy(unsigned char const*, unsigned long)"));
+        QCOMPARE(BinaryParser::demangleSymbol("printf"), QString("printf"));
     }
 
     void parsesSyntheticPe64WithImportsExportsAndUtf16() {
@@ -181,12 +190,14 @@ private slots:
         f.write(buildSyntheticPe64());
         f.close();
 
-        Backend backend;
+        Backend backend(nullptr, dir.filePath("recent.json"));
         QVERIFY(backend.openFile(pePath));
         const auto &p = backend.parsed();
         QCOMPARE(p.format, QString("PE32+"));
         QCOMPARE(p.architecture, QString("x86-64"));
         QCOMPARE(p.subsystem, QString("Windows Console"));
+        QVERIFY(p.compileTime.contains("2023-11-14"));
+        QCOMPARE(p.imphash.size(), 32);
         QCOMPARE(p.sections.size(), 2);
         QVERIFY(p.neededLibraries.contains("KERNEL32.dll"));
 
@@ -210,6 +221,49 @@ private slots:
         // Jump by virtual address 0x140001000 -> file offset 0x200.
         QVERIFY(backend.jumpToAddress("0x140001000"));
         QCOMPARE(backend.hexJumpRow(), 0x200 / 16);
+
+        // Hex wildcard search + Data Inspector + persistent recentFiles.
+        QVERIFY(backend.searchHex("50 45 ?? 00", false));
+        QCOMPARE(backend.lastSearchOffset(), static_cast<qulonglong>(0x80));
+        const QVariantMap insp = backend.inspectOffset(0);
+        QCOMPARE(insp.value("u8").toString(), QString("77")); // 'M'
+        QCOMPARE(insp.value("u16LE").toString(), QString("23117")); // 0x5a4d
+
+        Backend backend2(nullptr, dir.filePath("recent.json"));
+        QVERIFY(backend2.recentFiles().contains(pePath));
+    }
+
+    void parsesSyntheticMachO64() {
+        QByteArray m(0x200, '\0');
+        // MH_MAGIC_64 (LE: cf fa ed fe)
+        putU32(m, 0, 0xfeedfacfu);
+        putU32(m, 4, 0x0100000cu); // ARM64
+        putU32(m, 12, 2);          // MH_EXECUTE
+        putU32(m, 16, 2);          // ncmds = 2
+        putU32(m, 24, 0x00200000u); // MH_PIE
+
+        // Command 0 at 0x20: LC_SEGMENT_64 (__TEXT, 72 bytes, no sections)
+        putU32(m, 0x20, 0x19);
+        putU32(m, 0x24, 72);
+        std::memcpy(m.data() + 0x28, "__TEXT", 6);
+        putU64(m, 0x38, 0x100000000ULL);
+        putU64(m, 0x40, 0x4000);
+        putU64(m, 0x48, 0);
+        putU64(m, 0x50, 0x200);
+        putU32(m, 0x5c, 5); // R-X
+
+        // Command 1 at 0x68: LC_MAIN (24 bytes, entryoff=0x100)
+        putU32(m, 0x68, 0x80000028u);
+        putU32(m, 0x6c, 24);
+        putU64(m, 0x70, 0x100);
+
+        const auto parsed = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size(), "hello.macho");
+        QVERIFY(parsed.valid);
+        QCOMPARE(parsed.format, QString("Mach-O 64"));
+        QCOMPARE(parsed.architecture, QString("ARM64"));
+        QCOMPARE(parsed.imageBase, static_cast<uint64_t>(0x100000000ULL));
+        QCOMPARE(parsed.entryPoint, static_cast<uint64_t>(0x100000100ULL));
+        QCOMPARE(parsed.segments.size(), 1);
     }
 
     void handlesMalformedAndTruncatedInputsSafely() {

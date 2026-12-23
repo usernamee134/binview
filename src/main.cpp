@@ -1,4 +1,4 @@
-// binview — Native ELF and PE binary format inspector, entropy analyzer, and mmap hex viewer.
+// binview — Native ELF, PE, and Mach-O binary format inspector, entropy analyzer, and mmap hex viewer.
 
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -9,6 +9,8 @@
 #include <QQuickStyle>
 #include <QTextStream>
 #include <QUrl>
+#include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -60,9 +62,11 @@ void printUsage(QTextStream &out) {
         << "Terminal options:\n"
         << "  --json                          Output full structured report as JSON (paged in TTY)\n"
         << "  --sections                      Print only sections & segments (paged in TTY)\n"
-        << "  --symbols                       Include full imports / exports / symbols (paged in TTY)\n"
-        << "  --strings                       Include extracted ASCII & UTF-16LE strings (paged in TTY)\n"
-        << "  --all                           Include full report + symbols + strings (paged in TTY)\n"
+        << "  --symbols                       Print full demangled imports / exports / symbols (paged)\n"
+        << "  --strings                       Print extracted ASCII & UTF-16LE strings (paged)\n"
+        << "  --all                           Include full report + symbols + strings (paged)\n"
+        << "  --filter <text>                 Filter symbols or strings by substring (case-insensitive)\n"
+        << "  --hex <offset|va> [len]         Dump hex + ASCII slice (default 256 bytes)\n"
         << "  --min <N>                       Minimum string length (default: 4)\n"
         << "  -P, --no-pager, --stdout        Print large output directly to terminal instead of pager\n"
         << "  -p, --pager                     Force pager even for default summary output\n"
@@ -86,7 +90,6 @@ bool writeThroughPager(const QByteArray &data) {
         if (dup2(pipefd[0], STDIN_FILENO) < 0)
             _exit(127);
         close(pipefd[0]);
-        // Use less -R (alternate screen enabled so quitting leaves terminal clean).
         execlp("less", "less", "-R", static_cast<char *>(nullptr));
         _exit(127);
     }
@@ -114,7 +117,7 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
     out << "\n" << c.yellow() << "Sections (" << p.sections.size() << ")" << c.reset() << "\n";
     out << c.dim()
         << QString("Name").leftJustified(22)
-        << QString("Type").leftJustified(12)
+        << QString("Type").leftJustified(14)
         << QString("Virtual Addr").leftJustified(16)
         << QString("Offset").leftJustified(12)
         << QString("Size").leftJustified(11)
@@ -126,7 +129,7 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
         const char *entColor = s.entropy >= 7.2 ? c.red()
                              : (s.entropy >= 6.0 ? c.yellow() : c.green());
         out << s.name.left(21).leftJustified(22)
-            << c.dim() << s.type.left(11).leftJustified(12) << c.reset()
+            << c.dim() << s.type.left(13).leftJustified(14) << c.reset()
             << c.cyan() << QString("0x%1").arg(s.virtualAddress, 0, 16).leftJustified(16) << c.reset()
             << QString("0x%1").arg(s.fileOffset, 0, 16).leftJustified(12)
             << formatSize(s.fileSize).leftJustified(11)
@@ -148,12 +151,20 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
     }
 }
 
-void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, int limit) {
-    out << "\n" << c.yellow() << "Symbols / Imports / Exports (" << p.symbols.size() << ")" << c.reset() << "\n";
-    int shown = 0;
+void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
+    out << "\n" << c.yellow() << "Symbols / Imports / Exports" << c.reset();
+    if (!filter.isEmpty())
+        out << c.dim() << " [filter: " << filter << "]" << c.reset();
+    out << "\n";
+    int matched = 0;
     for (const auto &sym : p.symbols) {
-        if (limit > 0 && shown >= limit)
-            break;
+        if (!filter.isEmpty()
+            && !sym.name.contains(filter, Qt::CaseInsensitive)
+            && !sym.rawName.contains(filter, Qt::CaseInsensitive)
+            && !sym.library.contains(filter, Qt::CaseInsensitive)
+            && !sym.section.contains(filter, Qt::CaseInsensitive)) {
+            continue;
+        }
         const char *kindColor = sym.kind == "Import" ? c.cyan()
                               : (sym.kind == "Export" ? c.green() : c.dim());
         const QString source = !sym.library.isEmpty() ? sym.library : sym.section;
@@ -162,48 +173,113 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, i
             << sym.type.leftJustified(9)
             << source.left(18).leftJustified(20)
             << sym.name << "\n";
-        ++shown;
+        ++matched;
     }
-    if (limit > 0 && p.symbols.size() > limit)
-        out << c.dim() << "... " << (p.symbols.size() - limit) << " more (pass --symbols or --all to show all)" << c.reset() << "\n";
+    out << c.dim() << "(" << matched << " / " << p.symbols.size() << " symbols shown)" << c.reset() << "\n";
 }
 
-void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, int limit) {
-    out << "\n" << c.yellow() << "Strings (" << p.strings.size() << ")" << c.reset() << "\n";
-    int shown = 0;
+void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
+    out << "\n" << c.yellow() << "Strings" << c.reset();
+    if (!filter.isEmpty())
+        out << c.dim() << " [filter: " << filter << "]" << c.reset();
+    out << "\n";
+    int matched = 0;
     for (const auto &s : p.strings) {
-        if (limit > 0 && shown >= limit)
-            break;
+        if (!filter.isEmpty()
+            && !s.value.contains(filter, Qt::CaseInsensitive)
+            && !s.section.contains(filter, Qt::CaseInsensitive)) {
+            continue;
+        }
         out << c.cyan() << QString("0x%1").arg(s.fileOffset, 8, 16, QChar('0')) << c.reset() << " "
             << c.dim() << QString("[%1]").arg(s.encoding).leftJustified(11)
             << (s.section.isEmpty() ? QString("—") : s.section).left(14).leftJustified(15) << c.reset()
             << s.value << "\n";
-        ++shown;
+        ++matched;
     }
-    if (limit > 0 && p.strings.size() > limit)
-        out << c.dim() << "... " << (p.strings.size() - limit) << " more (pass --strings or --all to show all)" << c.reset() << "\n";
+    out << c.dim() << "(" << matched << " / " << p.strings.size() << " strings shown)" << c.reset() << "\n";
+}
+
+bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrExpr, uint64_t length, const Ansi &c, QString *errOut) {
+    const uint8_t *data = backend.rawData();
+    const size_t size = backend.rawSize();
+    if (!data || size == 0)
+        return false;
+
+    QString s = addrExpr.trimmed();
+    bool ok = false;
+    uint64_t val = s.startsWith("0x", Qt::CaseInsensitive) ? s.mid(2).toULongLong(&ok, 16) : s.toULongLong(&ok, 16);
+    if (!ok)
+        val = s.toULongLong(&ok, 10);
+    if (!ok) {
+        if (errOut) *errOut = QString("Invalid hex offset/VA: %1").arg(addrExpr);
+        return false;
+    }
+
+    uint64_t off = val;
+    if (!backend.parsed().vaToOffset(val, &off)) {
+        if (val >= size) {
+            if (errOut) *errOut = QString("Address 0x%1 is out of range.").arg(val, 0, 16);
+            return false;
+        }
+        off = val;
+    }
+
+    const uint64_t end = std::min<uint64_t>(size, off + std::max<uint64_t>(1, length));
+    const QString sec = backend.parsed().sectionForOffset(off);
+    out << c.yellow() << "Hex Dump" << c.reset()
+        << " offset=" << c.cyan() << "0x" << QString::number(off, 16) << c.reset()
+        << " len=" << (end - off)
+        << (sec.isEmpty() ? QString() : QString(" section=%1").arg(sec)) << "\n";
+
+    for (uint64_t cur = off; cur < end; cur += 16) {
+        const uint64_t n = std::min<uint64_t>(16, end - cur);
+        out << c.cyan() << QString("%1").arg(cur, 8, 16, QChar('0')) << c.reset() << "  ";
+        QString ascii;
+        for (uint64_t i = 0; i < 16; ++i) {
+            if (i == 8) out << " ";
+            if (i < n) {
+                const uint8_t b = data[cur + i];
+                out << QString("%1 ").arg(b, 2, 16, QChar('0'));
+                ascii.append((b >= 0x20 && b <= 0x7e) ? QChar(b) : QChar('.'));
+            } else {
+                out << "   ";
+            }
+        }
+        out << " " << c.green() << "|" << ascii << "|" << c.reset() << "\n";
+    }
+    return true;
 }
 
 void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
-                     bool showAllSymbols, bool showAllStrings) {
+                     bool showAllSymbols, bool showAllStrings, const QString &filter) {
     out << c.bold() << c.yellow() << p.fileName << c.reset()
         << " — " << c.bold() << p.format << " " << p.architecture << c.reset()
         << " (" << p.fileType << ")\n";
     out << c.dim() << QString(76, QChar('-')) << c.reset() << "\n";
-    out << "  " << c.dim() << "Path:        " << c.reset() << p.filePath << "\n";
-    out << "  " << c.dim() << "Size:        " << c.reset() << formatSize(p.fileSize) << " (" << p.fileSize << " bytes)\n";
-    out << "  " << c.dim() << "Endianness:  " << c.reset() << p.endianness << "\n";
-    out << "  " << c.dim() << "Entry Point: " << c.reset() << c.cyan() << "0x" << QString::number(p.entryPoint, 16) << c.reset() << "\n";
-    out << "  " << c.dim() << "Image Base:  " << c.reset() << c.cyan() << "0x" << QString::number(p.imageBase, 16) << c.reset() << "\n";
+    out << "  " << c.dim() << "Path:         " << c.reset() << p.filePath << "\n";
+    out << "  " << c.dim() << "Size:         " << c.reset() << formatSize(p.fileSize) << " (" << p.fileSize << " bytes)\n";
+    out << "  " << c.dim() << "Endianness:   " << c.reset() << p.endianness << "\n";
+    out << "  " << c.dim() << "Entry Point:  " << c.reset() << c.cyan() << "0x" << QString::number(p.entryPoint, 16) << c.reset() << "\n";
+    out << "  " << c.dim() << "Image Base:   " << c.reset() << c.cyan() << "0x" << QString::number(p.imageBase, 16) << c.reset() << "\n";
     if (!p.interpreter.isEmpty())
-        out << "  " << c.dim() << "Interpreter: " << c.reset() << p.interpreter << "\n";
+        out << "  " << c.dim() << "Interpreter:  " << c.reset() << p.interpreter << "\n";
     if (!p.subsystem.isEmpty())
-        out << "  " << c.dim() << "Subsystem:   " << c.reset() << p.subsystem << "\n";
-    out << "  " << c.dim() << "Stripped:    " << c.reset() << (p.stripped ? "Yes" : "No") << "\n";
-    out << "  " << c.dim() << "Entropy:     " << c.reset()
+        out << "  " << c.dim() << "Subsystem:    " << c.reset() << p.subsystem << "\n";
+    if (!p.abiTag.isEmpty())
+        out << "  " << c.dim() << "ABI Tag:      " << c.reset() << p.abiTag << "\n";
+    if (!p.isaLevel.isEmpty())
+        out << "  " << c.dim() << "ISA Level:    " << c.reset() << p.isaLevel << "\n";
+    if (!p.buildId.isEmpty())
+        out << "  " << c.dim() << "Build ID:     " << c.reset() << p.buildId << "\n";
+    if (!p.compileTime.isEmpty())
+        out << "  " << c.dim() << "Compile Time: " << c.reset() << p.compileTime << "\n";
+    if (!p.imphash.isEmpty())
+        out << "  " << c.dim() << "Imphash:      " << c.reset() << p.imphash << "\n";
+    out << "  " << c.dim() << "Stripped:     " << c.reset() << (p.stripped ? "Yes" : "No") << "\n";
+    out << "  " << c.dim() << "Entropy:      " << c.reset()
         << QString::number(p.overallEntropy, 'f', 2) << " / 8.00 [" << entropyBar(p.overallEntropy, 16) << "]\n";
-    out << "  " << c.dim() << "SHA-256:     " << c.reset() << p.sha256 << "\n";
-    out << "  " << c.dim() << "MD5:         " << c.reset() << p.md5 << "\n";
+    out << "  " << c.dim() << "SHA-256:      " << c.reset() << p.sha256 << "\n";
+    out << "  " << c.dim() << "MD5:          " << c.reset() << p.md5 << "\n";
 
     if (!p.mitigations.isEmpty()) {
         out << "\n" << c.yellow() << "Security Mitigations" << c.reset() << "\n";
@@ -229,7 +305,7 @@ void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
         printSectionsTable(out, p, c);
 
     if (showAllSymbols) {
-        printSymbolsTable(out, p, c, 0);
+        printSymbolsTable(out, p, c, filter);
     } else if (!p.symbols.isEmpty()) {
         int imports = 0, exports = 0;
         for (const auto &s : p.symbols) {
@@ -242,7 +318,7 @@ void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
     }
 
     if (showAllStrings) {
-        printStringsTable(out, p, c, 0);
+        printStringsTable(out, p, c, filter);
     } else {
         out << c.yellow() << "Strings" << c.reset() << ": "
             << p.strings.size() << " extracted "
@@ -256,7 +332,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -282,16 +358,31 @@ int runCli(int argc, char *argv[]) {
     bool explicitStrings = args.contains("--strings");
 
     int minLen = 4;
-    const int minIdx = args.indexOf("--min");
-    if (minIdx >= 0 && minIdx + 1 < args.size())
-        minLen = args.value(minIdx + 1).toInt();
+    QString filterText;
+    QString hexAddr;
+    uint64_t hexLen = 256;
 
-    // Parse positional arguments: supports both `binview <file>` and `binview <subcmd> <file>`.
     QStringList positional;
     for (int i = 1; i < args.size(); ++i) {
         const QString &a = args.at(i);
-        if (a == "--min") {
-            ++i;
+        if (a == "--min" && i + 1 < args.size()) {
+            minLen = args.at(++i).toInt();
+            continue;
+        }
+        if ((a == "--filter" || a == "-f") && i + 1 < args.size()) {
+            filterText = args.at(++i);
+            continue;
+        }
+        if (a == "--hex" && i + 1 < args.size()) {
+            hexAddr = args.at(++i);
+            if (i + 1 < args.size() && !args.at(i + 1).startsWith('-')) {
+                bool okLen = false;
+                const uint64_t parsedLen = args.at(i + 1).toULongLong(&okLen, 0);
+                if (okLen && parsedLen > 0) {
+                    hexLen = parsedLen;
+                    ++i;
+                }
+            }
             continue;
         }
         if (a.startsWith('-'))
@@ -324,7 +415,8 @@ int runCli(int argc, char *argv[]) {
     }
 
     const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
-                          || mode == "sections" || mode == "symbols" || mode == "strings";
+                          || mode == "sections" || mode == "symbols" || mode == "strings"
+                          || (!hexAddr.isEmpty() && hexLen > 512);
     const bool usePager = isTty && !noPager && (forcePager || largeOutput);
 
     QString buffer;
@@ -332,16 +424,22 @@ int runCli(int argc, char *argv[]) {
 
     if (jsonFlag) {
         bufOut << QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented));
+    } else if (!hexAddr.isEmpty()) {
+        QString hexErr;
+        if (!printHexDump(bufOut, backend, hexAddr, hexLen, color, &hexErr)) {
+            err << hexErr << "\n";
+            return 1;
+        }
     } else {
         const auto &p = backend.parsed();
         if (mode == "sections" || (explicitSections && !explicitSymbols && !explicitStrings && !allFlag)) {
             printSectionsTable(bufOut, p, color);
-        } else if (mode == "symbols") {
-            printSymbolsTable(bufOut, p, color, 0);
-        } else if (mode == "strings") {
-            printStringsTable(bufOut, p, color, 0);
+        } else if (mode == "symbols" || (explicitSymbols && !explicitStrings && !allFlag)) {
+            printSymbolsTable(bufOut, p, color, filterText);
+        } else if (mode == "strings" || (explicitStrings && !explicitSymbols && !allFlag)) {
+            printStringsTable(bufOut, p, color, filterText);
         } else {
-            printFullReport(bufOut, p, color, allFlag || explicitSymbols, allFlag || explicitStrings);
+            printFullReport(bufOut, p, color, allFlag || explicitSymbols, allFlag || explicitStrings, filterText);
         }
     }
     bufOut.flush();
@@ -360,13 +458,8 @@ bool shouldLaunchGui(int argc, char *argv[]) {
         if (arg == "--gui" || arg == "open")
             return true;
     }
-    // With no arguments, open GUI when launched outside a terminal (e.g. desktop
-    // launcher), and print CLI usage when run interactively in a shell.
     if (argc <= 1)
         return isatty(STDOUT_FILENO) == 0;
-
-    // Any file argument or CLI flag without --gui/open runs in terminal mode,
-    // so `binview <file>` and `binview <file> | less` always print to stdout.
     return false;
 }
 
@@ -378,9 +471,8 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
-    // Matches the window to binview.desktop for Hyprland and the Omarchy launcher.
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));
 

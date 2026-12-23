@@ -1,12 +1,16 @@
 #include "binaryparser.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QFileInfo>
 #include <QSet>
+#include <QTimeZone>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <cxxabi.h>
 
 namespace {
 
@@ -59,12 +63,11 @@ public:
         if (m_le) {
             u32(off, &lo);
             u32(off + 4, &hi);
-            *out = (static_cast<uint64_t>(hi) << 32) | lo;
         } else {
             u32(off, &hi);
             u32(off + 4, &lo);
-            *out = (static_cast<uint64_t>(hi) << 32) | lo;
         }
+        *out = (static_cast<uint64_t>(hi) << 32) | lo;
         return true;
     }
 
@@ -114,6 +117,7 @@ QString elfPhTypeName(uint32_t type) {
     case 0x6474e551: return "PT_GNU_STACK";
     case 0x6474e552: return "PT_GNU_RELRO";
     case 0x6474e553: return "PT_GNU_PROPERTY";
+    case 0x6474e554: return "PT_GNU_SFRAME";
     default: return QString("0x%1").arg(type, 8, 16, QChar('0'));
     }
 }
@@ -133,10 +137,18 @@ QString elfShTypeName(uint32_t type) {
     case 11: return "DYNSYM";
     case 14: return "INIT_ARRAY";
     case 15: return "FINI_ARRAY";
+    case 16: return "PREINIT_ARRAY";
+    case 17: return "GROUP";
+    case 18: return "SYMTAB_SHNDX";
+    case 19: return "RELR";
+    case 0x6ffffff4: return "GNU_SFRAME";
+    case 0x6ffffff5: return "GNU_ATTRIBUTES";
     case 0x6ffffff6: return "GNU_HASH";
+    case 0x6ffffff7: return "GNU_LIBLIST";
     case 0x6ffffffd: return "VERDEF";
     case 0x6ffffffe: return "VERNEED";
     case 0x6fffffff: return "VERSYM";
+    case 0x70000001: return "X86_64_UNWIND";
     default: return QString("0x%1").arg(type, 0, 16);
     }
 }
@@ -163,6 +175,17 @@ QString elfSymType(uint8_t info) {
     }
 }
 
+QString elfAbiOsName(uint32_t os) {
+    switch (os) {
+    case 0: return "Linux";
+    case 1: return "GNU/Hurd";
+    case 2: return "Solaris";
+    case 3: return "FreeBSD";
+    case 4: return "NetBSD";
+    default: return QString("OS %1").arg(os);
+    }
+}
+
 QString peMachineName(uint16_t machine) {
     switch (machine) {
     case 0x014c: return "x86 (i386)";
@@ -184,6 +207,100 @@ QString peSubsystemName(uint16_t sub) {
     case 11: return "EFI Boot Driver";
     case 12: return "EFI Runtime Driver";
     default: return QString("Subsystem %1").arg(sub);
+    }
+}
+
+QString machoCpuName(uint32_t cpu) {
+    switch (cpu) {
+    case 0x01000007: return "x86-64";
+    case 0x0100000c: return "ARM64";
+    case 7: return "x86";
+    case 12: return "ARM";
+    default: return QString("CPU 0x%1").arg(cpu, 0, 16);
+    }
+}
+
+QString machoFileTypeName(uint32_t ft) {
+    switch (ft) {
+    case 1: return "Mach-O Object";
+    case 2: return "Mach-O Executable";
+    case 6: return "Mach-O Dynamic Library (.dylib)";
+    case 8: return "Mach-O Bundle";
+    case 10: return "Mach-O dSYM";
+    default: return QString("Mach-O Type %1").arg(ft);
+    }
+}
+
+void parseElfNotesRegion(const ByteReader &r, uint64_t offset, uint64_t size,
+                         uint64_t align, ParsedBinary &out,
+                         bool &hasIbt, bool &hasShstk, bool &hasBti, bool &hasPac) {
+    if (size < 12 || !r.inRange(offset, size))
+        return;
+    auto alignUp = [](uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); };
+    uint64_t cur = offset;
+    const uint64_t end = offset + size;
+
+    while (cur + 12 <= end) {
+        uint32_t namesz = 0, descsz = 0, ntype = 0;
+        if (!r.u32(cur, &namesz) || !r.u32(cur + 4, &descsz) || !r.u32(cur + 8, &ntype))
+            break;
+        const uint64_t nameOff = cur + 12;
+        const uint64_t descOff = cur + alignUp(12 + static_cast<uint64_t>(namesz), align);
+        const uint64_t nextNote = descOff + alignUp(descsz, align);
+        if (descOff > end || descsz > end - descOff)
+            break;
+
+        const QString owner = (namesz > 0 && namesz <= 64) ? r.cstring(nameOff, namesz) : QString();
+        if (owner == "GNU") {
+            if (ntype == 3 && descsz > 0 && descsz <= 64 && out.buildId.isEmpty()) { // NT_GNU_BUILD_ID
+                out.buildId = QString::fromLatin1(
+                    QByteArray(reinterpret_cast<const char *>(r.raw() + descOff), static_cast<qsizetype>(descsz)).toHex());
+            } else if (ntype == 1 && descsz >= 16 && out.abiTag.isEmpty()) { // NT_GNU_ABI_TAG
+                uint32_t os = 0, maj = 0, min = 0, sub = 0;
+                if (r.u32(descOff, &os) && r.u32(descOff + 4, &maj)
+                    && r.u32(descOff + 8, &min) && r.u32(descOff + 12, &sub)) {
+                    out.abiTag = QString("%1 %2.%3.%4").arg(elfAbiOsName(os)).arg(maj).arg(min).arg(sub);
+                }
+            } else if (ntype == 5) { // NT_GNU_PROPERTY_TYPE_0
+                uint64_t pcur = descOff;
+                const uint64_t pend = descOff + descsz;
+                while (pcur + 8 <= pend) {
+                    uint32_t prType = 0, prDatasz = 0;
+                    if (!r.u32(pcur, &prType) || !r.u32(pcur + 4, &prDatasz))
+                        break;
+                    if (prDatasz > pend - (pcur + 8))
+                        break;
+                    if (prType == 0xc0000002 && prDatasz >= 4) { // GNU_PROPERTY_X86_FEATURE_1_AND
+                        uint32_t bits = 0;
+                        if (r.u32(pcur + 8, &bits)) {
+                            hasIbt = hasIbt || ((bits & 0x1u) != 0);
+                            hasShstk = hasShstk || ((bits & 0x2u) != 0);
+                        }
+                    } else if (prType == 0xc0000000 && prDatasz >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+                        uint32_t bits = 0;
+                        if (r.u32(pcur + 8, &bits)) {
+                            hasBti = hasBti || ((bits & 0x1u) != 0);
+                            hasPac = hasPac || ((bits & 0x2u) != 0);
+                        }
+                    } else if (prType == 0xc0008002 && prDatasz >= 4 && out.isaLevel.isEmpty()) { // GNU_PROPERTY_X86_ISA_1_NEEDED
+                        uint32_t bits = 0;
+                        if (r.u32(pcur + 8, &bits)) {
+                            if (bits & 0x8u) out.isaLevel = "x86-64-v4";
+                            else if (bits & 0x4u) out.isaLevel = "x86-64-v3";
+                            else if (bits & 0x2u) out.isaLevel = "x86-64-v2";
+                            else if (bits & 0x1u) out.isaLevel = "x86-64-v1 (baseline)";
+                        }
+                    }
+                    const uint64_t step = alignUp(8 + static_cast<uint64_t>(prDatasz), align);
+                    if (step == 0 || pcur + step <= pcur)
+                        break;
+                    pcur += step;
+                }
+            }
+        }
+        if (nextNote <= cur)
+            break;
+        cur = nextNote;
     }
 }
 
@@ -229,11 +346,12 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     out.architecture = elfMachineName(eMachine);
     out.entryPoint = eEntry;
 
+    bool hasImageBase = false;
     bool hasGnuStack = false;
     bool stackExecutable = false;
     bool hasGnuRelro = false;
+    bool hasIbt = false, hasShstk = false, hasBti = false, hasPac = false;
     uint64_t dynOffset = 0, dynSize = 0;
-    uint64_t propOffset = 0, propSize = 0;
 
     // Program Headers (Segments)
     const uint16_t maxPh = std::min<uint16_t>(ePhnum, 512);
@@ -242,7 +360,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         if (!r.inRange(off, is64 ? 56 : 32))
             break;
         uint32_t pType = 0, pFlags = 0;
-        uint64_t pOffset = 0, pVaddr = 0, pFilesz = 0, pMemsz = 0;
+        uint64_t pOffset = 0, pVaddr = 0, pFilesz = 0, pMemsz = 0, pAlign = 4;
         if (is64) {
             r.u32(off, &pType);
             r.u32(off + 4, &pFlags);
@@ -250,18 +368,21 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             r.u64(off + 16, &pVaddr);
             r.u64(off + 32, &pFilesz);
             r.u64(off + 40, &pMemsz);
+            r.u64(off + 48, &pAlign);
         } else {
-            uint32_t foff = 0, va = 0, fsz = 0, msz = 0;
+            uint32_t foff = 0, va = 0, fsz = 0, msz = 0, al = 4;
             r.u32(off, &pType);
             r.u32(off + 4, &foff);
             r.u32(off + 8, &va);
             r.u32(off + 16, &fsz);
             r.u32(off + 20, &msz);
             r.u32(off + 24, &pFlags);
+            r.u32(off + 28, &al);
             pOffset = foff;
             pVaddr = va;
             pFilesz = fsz;
             pMemsz = msz;
+            pAlign = al;
         }
 
         BinarySegment seg;
@@ -275,24 +396,29 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         seg.executable = (pFlags & 1) != 0;
         out.segments.append(seg);
 
-        if (pType == 1 && out.imageBase == 0) // PT_LOAD
+        // First PT_LOAD sets Image Base (0x0 for PIE executables).
+        if (pType == 1 && !hasImageBase) {
             out.imageBase = pVaddr;
+            hasImageBase = true;
+        }
         if (pType == 2) { // PT_DYNAMIC
             dynOffset = pOffset;
             dynSize = pFilesz;
         }
         if (pType == 3 && pFilesz > 0) // PT_INTERP
             out.interpreter = r.cstring(pOffset, std::min<uint64_t>(pFilesz, 256));
+        if (pType == 4 && pFilesz > 0) { // PT_NOTE
+            const uint64_t noteAlign = (pAlign == 8) ? 8 : 4;
+            parseElfNotesRegion(r, pOffset, pFilesz, noteAlign, out, hasIbt, hasShstk, hasBti, hasPac);
+        }
         if (pType == 0x6474e551) { // PT_GNU_STACK
             hasGnuStack = true;
             stackExecutable = seg.executable;
         }
         if (pType == 0x6474e552) // PT_GNU_RELRO
             hasGnuRelro = true;
-        if (pType == 0x6474e553 && pFilesz > 0) { // PT_GNU_PROPERTY
-            propOffset = pOffset;
-            propSize = pFilesz;
-        }
+        if (pType == 0x6474e553 && pFilesz > 0) // PT_GNU_PROPERTY
+            parseElfNotesRegion(r, pOffset, pFilesz, is64 ? 8 : 4, out, hasIbt, hasShstk, hasBti, hasPac);
     }
 
     // Section Headers
@@ -304,6 +430,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         uint64_t offset = 0;
         uint64_t size = 0;
         uint32_t link = 0;
+        uint64_t addralign = 4;
         uint64_t entsize = 0;
     };
 
@@ -323,9 +450,10 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             r.u64(off + 24, &sh.offset);
             r.u64(off + 32, &sh.size);
             r.u32(off + 40, &sh.link);
+            r.u64(off + 48, &sh.addralign);
             r.u64(off + 56, &sh.entsize);
         } else {
-            uint32_t flags32 = 0, addr32 = 0, off32 = 0, sz32 = 0, ent32 = 0;
+            uint32_t flags32 = 0, addr32 = 0, off32 = 0, sz32 = 0, al32 = 4, ent32 = 0;
             r.u32(off, &sh.nameOff);
             r.u32(off + 4, &sh.type);
             r.u32(off + 8, &flags32);
@@ -333,11 +461,13 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             r.u32(off + 16, &off32);
             r.u32(off + 20, &sz32);
             r.u32(off + 24, &sh.link);
+            r.u32(off + 32, &al32);
             r.u32(off + 36, &ent32);
             sh.flags = flags32;
             sh.addr = addr32;
             sh.offset = off32;
             sh.size = sz32;
+            sh.addralign = al32;
             sh.entsize = ent32;
         }
         rawSections.append(sh);
@@ -362,16 +492,16 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         sec.virtualAddress = sh.addr;
         sec.fileOffset = sh.offset;
         sec.virtualSize = sh.size;
-        sec.fileSize = (sh.type == 8) ? 0 : sh.size; // SHT_NOBITS occupies no file bytes
-        sec.readable = (sh.flags & 0x2) != 0 || sec.fileSize > 0; // SHF_ALLOC
-        sec.writable = (sh.flags & 0x1) != 0;                     // SHF_WRITE
-        sec.executable = (sh.flags & 0x4) != 0;                   // SHF_EXECINSTR
+        sec.fileSize = (sh.type == 8) ? 0 : sh.size;
+        sec.readable = (sh.flags & 0x2) != 0 || sec.fileSize > 0;
+        sec.writable = (sh.flags & 0x1) != 0;
+        sec.executable = (sh.flags & 0x4) != 0;
         if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
             sec.entropy = BinaryParser::shannonEntropy(data + sec.fileOffset, static_cast<size_t>(sec.fileSize));
 
-        if (sh.type == 2) // SHT_SYMTAB
+        if (sh.type == 2)
             hasSymtab = true;
-        if (sh.type == 6 && dynSize == 0) { // SHT_DYNAMIC fallback
+        if (sh.type == 6 && dynSize == 0) {
             dynOffset = sh.offset;
             dynSize = sh.size;
         }
@@ -379,67 +509,14 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             dynstrOffset = sh.offset;
             dynstrSize = sh.size;
         }
-        if (sec.name == ".note.gnu.property" && propSize == 0 && sec.fileSize > 0) {
-            propOffset = sec.fileOffset;
-            propSize = sec.fileSize;
+        if (sh.type == 7 && sec.fileSize > 0) { // SHT_NOTE fallback if PT_NOTE omitted
+            const uint64_t noteAlign = (sh.addralign == 8) ? 8 : 4;
+            parseElfNotesRegion(r, sec.fileOffset, sec.fileSize, noteAlign, out, hasIbt, hasShstk, hasBti, hasPac);
         }
         out.sections.append(sec);
     }
 
-    // Parse NT_GNU_PROPERTY_TYPE_0 notes for Intel CET (IBT, SHSTK) and ARM64 (BTI, PAC).
-    bool hasIbt = false;
-    bool hasShstk = false;
-    bool hasBti = false;
-    bool hasPac = false;
-    if (propSize >= 16 && r.inRange(propOffset, propSize)) {
-        const uint64_t align = is64 ? 8 : 4;
-        auto alignUp = [](uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); };
-        uint64_t cur = propOffset;
-        const uint64_t end = propOffset + propSize;
-        while (cur + 12 <= end) {
-            uint32_t namesz = 0, descsz = 0, ntype = 0;
-            if (!r.u32(cur, &namesz) || !r.u32(cur + 4, &descsz) || !r.u32(cur + 8, &ntype))
-                break;
-            const uint64_t nameOff = cur + 12;
-            const uint64_t descOff = nameOff + alignUp(namesz, 4);
-            const uint64_t nextNote = descOff + alignUp(descsz, align);
-            if (descOff > end || descsz > end - descOff)
-                break;
-            if (ntype == 5 && namesz == 4 && r.cstring(nameOff, 4) == "GNU") {
-                uint64_t pcur = descOff;
-                const uint64_t pend = descOff + descsz;
-                while (pcur + 8 <= pend) {
-                    uint32_t prType = 0, prDatasz = 0;
-                    if (!r.u32(pcur, &prType) || !r.u32(pcur + 4, &prDatasz))
-                        break;
-                    if (prDatasz > pend - (pcur + 8))
-                        break;
-                    if (prType == 0xc0000002 && prDatasz >= 4) { // GNU_PROPERTY_X86_FEATURE_1_AND
-                        uint32_t bits = 0;
-                        if (r.u32(pcur + 8, &bits)) {
-                            hasIbt = (bits & 0x1u) != 0;
-                            hasShstk = (bits & 0x2u) != 0;
-                        }
-                    } else if (prType == 0xc0000000 && prDatasz >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
-                        uint32_t bits = 0;
-                        if (r.u32(pcur + 8, &bits)) {
-                            hasBti = (bits & 0x1u) != 0;
-                            hasPac = (bits & 0x2u) != 0;
-                        }
-                    }
-                    const uint64_t step = alignUp(8 + static_cast<uint64_t>(prDatasz), align);
-                    if (step == 0 || pcur + step <= pcur)
-                        break;
-                    pcur += step;
-                }
-            }
-            if (nextNote <= cur)
-                break;
-            cur = nextNote;
-        }
-    }
-
-    // Parse DT_* dynamic entries (DT_NEEDED, DT_BIND_NOW, DT_TEXTREL, DT_FLAGS, DT_FLAGS_1, DT_RPATH, DT_RUNPATH).
+    // Parse DT_* dynamic entries.
     bool bindNow = false;
     bool df1Pie = false;
     bool hasTextRel = false;
@@ -460,38 +537,38 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 tag = t32;
                 val = v32;
             }
-            if (tag == 0) // DT_NULL
+            if (tag == 0)
                 break;
-            if (tag == 1 && dynstrSize > 0 && val < dynstrSize) { // DT_NEEDED
+            if (tag == 1 && dynstrSize > 0 && val < dynstrSize) {
                 const QString lib = r.cstring(dynstrOffset + val, dynstrSize - val);
                 if (!lib.isEmpty() && !out.neededLibraries.contains(lib))
                     out.neededLibraries.append(lib);
-            } else if (tag == 15 && dynstrSize > 0 && val < dynstrSize) { // DT_RPATH
+            } else if (tag == 15 && dynstrSize > 0 && val < dynstrSize) {
                 rpath = r.cstring(dynstrOffset + val, dynstrSize - val);
-            } else if (tag == 22) { // DT_TEXTREL
+            } else if (tag == 22) {
                 hasTextRel = true;
-            } else if (tag == 29 && dynstrSize > 0 && val < dynstrSize) { // DT_RUNPATH
+            } else if (tag == 29 && dynstrSize > 0 && val < dynstrSize) {
                 runpath = r.cstring(dynstrOffset + val, dynstrSize - val);
-            } else if (tag == 24) { // DT_BIND_NOW
+            } else if (tag == 24) {
                 bindNow = true;
-            } else if (tag == 30) { // DT_FLAGS
-                if (val & 0x4) hasTextRel = true; // DF_TEXTREL
-                if (val & 0x8) bindNow = true;    // DF_BIND_NOW
-            } else if (tag == 0x6ffffffb) { // DT_FLAGS_1
-                if (val & 0x1) bindNow = true; // DF_1_NOW
-                if (val & 0x08000000) df1Pie = true; // DF_1_PIE
+            } else if (tag == 30) {
+                if (val & 0x4) hasTextRel = true;
+                if (val & 0x8) bindNow = true;
+            } else if (tag == 0x6ffffffb) {
+                if (val & 0x1) bindNow = true;
+                if (val & 0x08000000) df1Pie = true;
             }
         }
     }
 
-    // Parse .dynsym and .symtab symbols.
+    // Parse .dynsym and .symtab symbols (with native C++ demangling).
     bool hasCanary = false;
     bool hasFortify = false;
     QSet<QString> seenSymbols;
 
     for (int sIdx = 0; sIdx < rawSections.size(); ++sIdx) {
         const auto &sh = rawSections[sIdx];
-        if (sh.type != 2 && sh.type != 11) // SHT_SYMTAB or SHT_DYNSYM
+        if (sh.type != 2 && sh.type != 11)
             continue;
         if (sh.link >= static_cast<uint32_t>(rawSections.size()))
             continue;
@@ -527,17 +604,18 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
             if (stName == 0 || stName >= strSec.size)
                 continue;
-            const QString name = r.cstring(strSec.offset + stName, strSec.size - stName);
-            if (name.isEmpty())
+            const QString rawName = r.cstring(strSec.offset + stName, strSec.size - stName);
+            if (rawName.isEmpty())
                 continue;
 
-            if (name == "__stack_chk_fail" || name == "__stack_chk_guard")
+            if (rawName == "__stack_chk_fail" || rawName == "__stack_chk_guard")
                 hasCanary = true;
-            if (isDyn && name.endsWith("_chk") && name != "__stack_chk_fail")
+            if (isDyn && rawName.endsWith("_chk") && rawName != "__stack_chk_fail")
                 hasFortify = true;
 
             BinarySymbol sym;
-            sym.name = name;
+            sym.rawName = rawName;
+            sym.name = BinaryParser::demangleSymbol(rawName);
             sym.type = elfSymType(stInfo);
             sym.binding = elfSymBinding(stInfo);
             sym.address = stValue;
@@ -553,7 +631,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     sym.section = QString("0x%1").arg(stShndx, 0, 16);
             }
 
-            const QString dedupKey = sym.kind + ":" + sym.name + ":" + QString::number(sym.address);
+            const QString dedupKey = sym.kind + ":" + sym.rawName + ":" + QString::number(sym.address);
             if (!seenSymbols.contains(dedupKey)) {
                 seenSymbols.insert(dedupKey);
                 out.symbols.append(sym);
@@ -561,7 +639,6 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         }
     }
 
-    // File type classification.
     if (eType == 1)
         out.fileType = "Relocatable Object";
     else if (eType == 2)
@@ -575,14 +652,13 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
     out.stripped = !hasSymtab;
 
-    // Security Mitigations (first principles from ELF headers & tables).
     const bool isPie = (eType == 3);
     out.mitigations.append({
         "PIE",
         isPie ? "Enabled" : "Disabled",
         isPie ? "good" : "bad",
         isPie ? "ET_DYN allows kernel ASLR randomization of binary base address."
-              : "Fixed load address (ET_EXEC); binary base is not randomized."
+              : "Fixed load address (ET_EXEC); compile with -fPIE -pie."
     });
 
     const bool nxEnabled = hasGnuStack && !stackExecutable;
@@ -601,7 +677,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         (hasGnuRelro && bindNow) ? "good" : (hasGnuRelro ? "warn" : "bad"),
         (hasGnuRelro && bindNow)
             ? "PT_GNU_RELRO + BIND_NOW makes GOT entries read-only before main()."
-            : (hasGnuRelro ? "PT_GNU_RELRO present, but lazy binding leaves .got.plt writable."
+            : (hasGnuRelro ? "PT_GNU_RELRO present, but lazy binding leaves .got.plt writable (-Wl,-z,relro,-z,now)."
                            : "No PT_GNU_RELRO segment; relocation tables remain writable.")
     });
 
@@ -610,7 +686,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         hasCanary ? "Enabled" : "Not Found",
         hasCanary ? "good" : "warn",
         hasCanary ? "Imports __stack_chk_fail / __stack_chk_guard."
-                  : "No stack smash protector symbols detected in symbol tables."
+                  : "No stack smash protector symbols detected (-fstack-protector-strong)."
     });
 
     out.mitigations.append({
@@ -618,7 +694,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         hasFortify ? "Enabled" : "Not Found",
         hasFortify ? "good" : "info",
         hasFortify ? "Fortified *_chk libc wrappers imported."
-                   : "No fortified *_chk wrappers detected."
+                   : "No fortified *_chk wrappers detected (-D_FORTIFY_SOURCE=3)."
     });
 
     if (eMachine == 62 || eMachine == 3) {
@@ -627,7 +703,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             hasIbt ? "Enabled" : "Disabled",
             hasIbt ? "good" : "warn",
             hasIbt ? "Intel CET Indirect Branch Tracking (GNU_PROPERTY_X86_FEATURE_1_IBT)."
-                   : "Missing IBT property; compile with -fcf-protection=full to harden indirect jumps."
+                   : "Missing IBT property; compile with -fcf-protection=full."
         });
         out.mitigations.append({
             "CET: SHSTK",
@@ -700,11 +776,18 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     }
 
     uint16_t machine = 0, numSections = 0, optSize = 0, characteristics = 0;
+    uint32_t timeDateStamp = 0;
     const uint64_t coffOff = peOff + 4;
     r.u16(coffOff, &machine);
     r.u16(coffOff + 2, &numSections);
+    r.u32(coffOff + 4, &timeDateStamp);
     r.u16(coffOff + 16, &optSize);
     r.u16(coffOff + 18, &characteristics);
+
+    if (timeDateStamp > 0) {
+        out.compileTime = QDateTime::fromSecsSinceEpoch(timeDateStamp, QTimeZone::utc())
+                              .toString("yyyy-MM-dd HH:mm:ss 'UTC'");
+    }
 
     const uint64_t optOff = coffOff + 20;
     uint16_t magic = 0;
@@ -746,7 +829,6 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     out.entryPoint = imageBase + entryRva;
     out.subsystem = peSubsystemName(subsystem);
 
-    // Section Table
     const uint64_t secTableOff = optOff + optSize;
     const uint16_t maxSecs = std::min<uint16_t>(numSections, 512);
     for (uint16_t i = 0; i < maxSecs; ++i) {
@@ -785,7 +867,8 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         return r.u32(off, rvaOut) && r.u32(off + 4, szOut) && *rvaOut != 0 && *szOut != 0;
     };
 
-    // Import Directory Table (Directory 1)
+    // Import Directory Table (Directory 1) + imphash collection.
+    QStringList impHashParts;
     uint32_t impRva = 0, impSize = 0;
     if (readDataDir(1, &impRva, &impSize)) {
         uint64_t impOff = 0;
@@ -803,6 +886,14 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                 const QString dllName = r.cstring(dllNameOff, 256);
                 if (!dllName.isEmpty() && !out.neededLibraries.contains(dllName))
                     out.neededLibraries.append(dllName);
+
+                QString dllBase = dllName.toLower();
+                for (const char *ext : {".dll", ".ocx", ".sys"}) {
+                    if (dllBase.endsWith(QLatin1String(ext))) {
+                        dllBase.chop(4);
+                        break;
+                    }
+                }
 
                 const uint32_t thunkRva = origFirstThunk != 0 ? origFirstThunk : firstThunk;
                 uint64_t thunkOff = 0;
@@ -830,18 +921,26 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     const bool byOrdinal = is64 ? ((val & (1ULL << 63)) != 0) : ((val & (1ULL << 31)) != 0);
                     if (byOrdinal) {
                         sym.type = "ORDINAL";
+                        sym.rawName = QString("ord%1").arg(val & 0xffff);
                         sym.name = QString("Ordinal #%1").arg(val & 0xffff);
                     } else {
                         uint64_t hintNameOff = 0;
                         if (peRvaToOffset(val & 0x7fffffffULL, out.sections, imageBase, &hintNameOff))
-                            sym.name = r.cstring(hintNameOff + 2, 256);
+                            sym.rawName = r.cstring(hintNameOff + 2, 256);
+                        sym.name = BinaryParser::demangleSymbol(sym.rawName);
                         sym.type = "FUNC";
                     }
-                    if (!sym.name.isEmpty())
+                    if (!sym.rawName.isEmpty()) {
+                        impHashParts.append(dllBase + "." + sym.rawName.toLower());
                         out.symbols.append(sym);
+                    }
                 }
             }
         }
+    }
+    if (!impHashParts.isEmpty()) {
+        out.imphash = QString::fromLatin1(
+            QCryptographicHash::hash(impHashParts.join(',').toUtf8(), QCryptographicHash::Md5).toHex());
     }
 
     // Export Directory Table (Directory 0)
@@ -871,9 +970,10 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         BinarySymbol sym;
                         sym.kind = "Export";
                         sym.type = "FUNC";
-                        sym.name = r.cstring(nOff, 256);
+                        sym.rawName = r.cstring(nOff, 256);
+                        sym.name = BinaryParser::demangleSymbol(sym.rawName);
                         sym.address = fnRva != 0 ? (imageBase + fnRva) : 0;
-                        if (!sym.name.isEmpty())
+                        if (!sym.rawName.isEmpty())
                             out.symbols.append(sym);
                     }
                 }
@@ -881,7 +981,6 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         }
     }
 
-    // Security Mitigations from PE DllCharacteristics & Data Directories.
     const bool aslr = (dllChars & 0x0040) != 0;
     const bool highEntropy = (dllChars & 0x0020) != 0;
     const bool dep = (dllChars & 0x0100) != 0;
@@ -892,7 +991,6 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     uint32_t clrRva = 0, clrSz = 0;
     const bool isDotNet = readDataDir(14, &clrRva, &clrSz);
 
-    // Check Debug Directory (Directory 6) for IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (20) -> CET Shadow Stack compat.
     bool peCetCompat = false;
     uint32_t dbgRva = 0, dbgSz = 0;
     if (readDataDir(6, &dbgRva, &dbgSz)) {
@@ -925,12 +1023,119 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                             "Control Flow Guard indirect-call validation (0x4000)."});
     out.mitigations.append({"CET: SHSTK", peCetCompat ? "Enabled" : "Disabled", peCetCompat ? "good" : "warn",
                             "PE Extended DLL Characteristics CET_COMPAT shadow stack support."});
-    out.mitigations.append({"NoSEH", noSeh ? "Enabled" : "Disabled", noSeh ? "info" : "info",
+    out.mitigations.append({"NoSEH", noSeh ? "Enabled" : "Disabled", "info",
                             "Image does not use Structured Exception Handling (0x0400)."});
     if (hasCert)
         out.mitigations.append({"Authenticode", "Present", "good", "Embedded PE Security Certificate directory."});
     if (isDotNet)
         out.mitigations.append({".NET / CLR", "Managed", "info", "Contains CLR Runtime Header (managed assembly)."});
+}
+
+void parseMachO64(const uint8_t *data, size_t size, bool littleEndian, ParsedBinary &out) {
+    if (size < 32) {
+        out.error = "Truncated Mach-O 64 header";
+        return;
+    }
+    ByteReader r(data, size, littleEndian);
+    uint32_t cpuType = 0, fileType = 0, ncmds = 0, flags = 0;
+    r.u32(4, &cpuType);
+    r.u32(12, &fileType);
+    r.u32(16, &ncmds);
+    r.u32(24, &flags);
+
+    out.format = "Mach-O 64";
+    out.endianness = littleEndian ? "Little-Endian" : "Big-Endian";
+    out.architecture = machoCpuName(cpuType);
+    out.fileType = machoFileTypeName(fileType);
+
+    uint64_t cur = 32;
+    bool hasBase = false;
+    uint64_t mainEntryOff = 0;
+    bool hasMain = false;
+
+    const uint32_t maxCmds = std::min<uint32_t>(ncmds, 1024);
+    for (uint32_t i = 0; i < maxCmds; ++i) {
+        uint32_t cmd = 0, cmdsize = 0;
+        if (!r.u32(cur, &cmd) || !r.u32(cur + 4, &cmdsize) || cmdsize < 8 || !r.inRange(cur, cmdsize))
+            break;
+
+        if (cmd == 0x19 && cmdsize >= 72) { // LC_SEGMENT_64
+            const QString segName = r.cstring(cur + 8, 16);
+            uint64_t vmaddr = 0, vmsize = 0, fileoff = 0, filesize = 0;
+            uint32_t initprot = 0, nsects = 0;
+            r.u64(cur + 24, &vmaddr);
+            r.u64(cur + 32, &vmsize);
+            r.u64(cur + 40, &fileoff);
+            r.u64(cur + 48, &filesize);
+            r.u32(cur + 60, &initprot);
+            r.u32(cur + 64, &nsects);
+
+            BinarySegment seg;
+            seg.type = segName;
+            seg.virtualAddress = vmaddr;
+            seg.memSize = vmsize;
+            seg.fileOffset = fileoff;
+            seg.fileSize = filesize;
+            seg.readable = (initprot & 1) != 0;
+            seg.writable = (initprot & 2) != 0;
+            seg.executable = (initprot & 4) != 0;
+            out.segments.append(seg);
+
+            if (segName == "__TEXT" && !hasBase) {
+                out.imageBase = vmaddr;
+                hasBase = true;
+            }
+
+            uint64_t secCur = cur + 72;
+            const uint32_t maxSects = std::min<uint32_t>(nsects, 256);
+            for (uint32_t s = 0; s < maxSects && secCur + 80 <= cur + cmdsize; ++s) {
+                BinarySection sec;
+                sec.name = r.cstring(secCur, 16);
+                sec.type = r.cstring(secCur + 16, 16);
+                uint64_t sAddr = 0, sSize = 0;
+                uint32_t sOff = 0;
+                r.u64(secCur + 32, &sAddr);
+                r.u64(secCur + 40, &sSize);
+                r.u32(secCur + 48, &sOff);
+                sec.virtualAddress = sAddr;
+                sec.virtualSize = sSize;
+                sec.fileOffset = sOff;
+                sec.fileSize = (sOff > 0) ? sSize : 0;
+                sec.readable = seg.readable;
+                sec.writable = seg.writable;
+                sec.executable = seg.executable;
+                if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
+                    sec.entropy = BinaryParser::shannonEntropy(data + sec.fileOffset, static_cast<size_t>(sec.fileSize));
+                out.sections.append(sec);
+                secCur += 80;
+            }
+        } else if ((cmd == 0x0c || cmd == 0x80000018 || cmd == 0x8000001f) && cmdsize >= 24) { // LC_LOAD_DYLIB etc.
+            uint32_t strOff = 0;
+            if (r.u32(cur + 8, &strOff) && strOff < cmdsize) {
+                const QString dylib = r.cstring(cur + strOff, cmdsize - strOff);
+                if (!dylib.isEmpty() && !out.neededLibraries.contains(dylib))
+                    out.neededLibraries.append(dylib);
+            }
+        } else if (cmd == 0x80000028 && cmdsize >= 24) { // LC_MAIN
+            r.u64(cur + 8, &mainEntryOff);
+            hasMain = true;
+        }
+        cur += cmdsize;
+    }
+
+    if (hasMain)
+        out.entryPoint = out.imageBase + mainEntryOff;
+
+    const bool pie = (flags & 0x00200000u) != 0;
+    const bool allowStackExec = (flags & 0x00020000u) != 0;
+    const bool noHeapExec = (flags & 0x01000000u) != 0;
+
+    out.mitigations.append({"PIE", pie ? "Enabled" : "Disabled", pie ? "good" : "bad",
+                            "MH_PIE enables ASLR for Mach-O images."});
+    out.mitigations.append({"NX Stack", !allowStackExec ? "Enabled" : "Disabled", !allowStackExec ? "good" : "bad",
+                            "Absence of MH_ALLOW_STACK_EXECUTION keeps the stack non-executable."});
+    out.mitigations.append({"NX Heap", noHeapExec ? "Enabled" : "Default", noHeapExec ? "good" : "info",
+                            "MH_NO_HEAP_EXECUTION marks heap pages non-executable."});
 }
 
 void buildDefensiveTriage(ParsedBinary &out) {
@@ -963,11 +1168,11 @@ void buildDefensiveTriage(ParsedBinary &out) {
     }
 
     for (const auto &seg : out.segments) {
-        if (seg.type == "PT_LOAD" && seg.writable && seg.executable) {
+        if ((seg.type == "PT_LOAD" || seg.type.startsWith("__")) && seg.writable && seg.executable) {
             out.findings.append({
                 "warn",
-                "Writable + Executable PT_LOAD segment",
-                QString("PT_LOAD at 0x%1 maps RWX memory.").arg(seg.virtualAddress, 0, 16)
+                QString("Writable + Executable segment (%1)").arg(seg.type),
+                QString("%1 at 0x%2 maps RWX memory.").arg(seg.type).arg(seg.virtualAddress, 0, 16)
             });
         }
     }
@@ -980,7 +1185,6 @@ void buildDefensiveTriage(ParsedBinary &out) {
         });
     }
 
-    // Surface missing or weakened hardening mitigations directly in Triage Findings.
     for (const auto &m : out.mitigations) {
         if (m.level == "bad") {
             out.findings.append({
@@ -1062,6 +1266,22 @@ QString ParsedBinary::sectionForOffset(uint64_t offset) const {
     return {};
 }
 
+QString BinaryParser::demangleSymbol(const QString &raw) {
+    if (!raw.startsWith("_Z"))
+        return raw;
+    const QByteArray utf8 = raw.toUtf8();
+    int status = 0;
+    char *demangled = abi::__cxa_demangle(utf8.constData(), nullptr, nullptr, &status);
+    if (status == 0 && demangled) {
+        const QString result = QString::fromUtf8(demangled);
+        std::free(demangled);
+        return result;
+    }
+    if (demangled)
+        std::free(demangled);
+    return raw;
+}
+
 double BinaryParser::shannonEntropy(const uint8_t *data, size_t size) {
     if (!data || size == 0)
         return 0.0;
@@ -1102,7 +1322,6 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
 
     auto isPrintable = [](uint8_t b) { return (b >= 0x20 && b <= 0x7e) || b == '\t'; };
 
-    // Pass 1: ASCII strings.
     size_t i = 0;
     while (i < size && result.size() < maxStrings) {
         if (!isPrintable(data[i])) {
@@ -1124,7 +1343,6 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
         }
     }
 
-    // Pass 2: UTF-16LE strings (common in Windows PE binaries).
     size_t j = 0;
     while (j + 1 < size && result.size() < maxStrings) {
         if (!isPrintable(data[j]) || data[j + 1] != 0) {
@@ -1167,7 +1385,6 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
         return out;
     }
 
-    // Compute cryptographic digests in chunks to avoid QByteArrayView int overflow on huge files.
     QCryptographicHash sha(QCryptographicHash::Sha256);
     QCryptographicHash md5(QCryptographicHash::Md5);
     constexpr size_t kChunk = 16 * 1024 * 1024;
@@ -1187,6 +1404,10 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
         parseElf(data, size, out);
     } else if (size >= 64 && data[0] == 'M' && data[1] == 'Z') {
         parsePe(data, size, out);
+    } else if (size >= 4 && ((data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe)
+                          || (data[0] == 0xfe && data[1] == 0xed && data[2] == 0xfa && data[3] == 0xcf))) {
+        const bool le = (data[0] == 0xcf);
+        parseMachO64(data, size, le, out);
     } else {
         out.format = "Raw";
         out.fileType = "Unrecognized / Raw Binary";

@@ -1,12 +1,15 @@
 #include "backend.h"
 
 #include <QClipboard>
+#include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSaveFile>
 #include <QUrl>
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -25,6 +28,71 @@ QString formatFileSize(uint64_t bytes) {
     if (bytes < 1024ULL * 1024 * 1024)
         return QString("%1 MiB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0), 0, 'f', 2);
     return QString("%1 GiB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+}
+
+// Parse either a hex byte pattern with optional ?? wildcards ("7f 45 ?? 46")
+// or an ASCII string pattern (quoted "\"ELF\"" or any non-hex text).
+bool parseSearchPattern(const QString &query, QVector<int> *patternOut) {
+    patternOut->clear();
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty())
+        return false;
+
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.size() >= 2) {
+        const QByteArray utf8 = trimmed.mid(1, trimmed.size() - 2).toUtf8();
+        for (char c : utf8)
+            patternOut->append(static_cast<unsigned char>(c));
+        return !patternOut->isEmpty();
+    }
+
+    if (trimmed.startsWith("text:", Qt::CaseInsensitive)) {
+        const QByteArray utf8 = trimmed.mid(5).toUtf8();
+        for (char c : utf8)
+            patternOut->append(static_cast<unsigned char>(c));
+        return !patternOut->isEmpty();
+    }
+
+    // Try interpreting tokens as hex bytes (with ?? wildcard).
+    const QStringList tokens = trimmed.split(' ', Qt::SkipEmptyParts);
+    bool allHexTokens = !tokens.isEmpty();
+    QVector<int> hexPat;
+    for (const QString &tok : tokens) {
+        if (tok == "??" || tok == "?") {
+            hexPat.append(-1);
+            continue;
+        }
+        QString clean = tok.startsWith("0x", Qt::CaseInsensitive) ? tok.mid(2) : tok;
+        if (clean.size() != 2) {
+            allHexTokens = false;
+            break;
+        }
+        bool ok = false;
+        const int byteVal = clean.toInt(&ok, 16);
+        if (!ok || byteVal < 0 || byteVal > 255) {
+            allHexTokens = false;
+            break;
+        }
+        hexPat.append(byteVal);
+    }
+
+    if (allHexTokens && !hexPat.isEmpty()) {
+        *patternOut = hexPat;
+        return true;
+    }
+
+    // Fallback: treat query as literal ASCII/UTF-8 text search.
+    const QByteArray utf8 = trimmed.toUtf8();
+    for (char c : utf8)
+        patternOut->append(static_cast<unsigned char>(c));
+    return !patternOut->isEmpty();
+}
+
+bool matchAt(const uint8_t *data, size_t pos, const QVector<int> &pattern) {
+    for (int i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] >= 0 && data[pos + static_cast<size_t>(i)] != static_cast<uint8_t>(pattern[i]))
+            return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -70,6 +138,12 @@ QVariant HexModel::data(const QModelIndex &index, int role) const {
         return static_cast<qulonglong>(off);
     case OffsetHexRole:
         return QString("%1").arg(off, 8, 16, QChar('0'));
+    case VaHexRole: {
+        uint64_t va = 0;
+        if (m_meta && m_meta->offsetToVa(off, &va))
+            return QString("%1").arg(va, 8, 16, QChar('0'));
+        return QStringLiteral("--------");
+    }
     case HexBytesRole: {
         QString out;
         out.reserve(50);
@@ -106,6 +180,7 @@ QHash<int, QByteArray> HexModel::roleNames() const {
     return {
         {OffsetRole, "offset"},
         {OffsetHexRole, "offsetHex"},
+        {VaHexRole, "vaHex"},
         {HexBytesRole, "hexBytes"},
         {AsciiRole, "asciiText"},
         {SectionRole, "sectionName"},
@@ -136,8 +211,10 @@ QString HexModel::formatSlice(uint64_t offset, size_t length, const QString &sty
     return hex.join(' ');
 }
 
-Backend::Backend(FilePicker *picker, QObject *parent)
-    : QObject(parent), m_picker(picker) {
+Backend::Backend(FilePicker *picker, const QString &recentPath, QObject *parent)
+    : QObject(parent),
+      m_picker(picker),
+      m_recentPath(recentPath.isEmpty() ? QDir::homePath() + "/.local/share/binview/recent.json" : recentPath) {
     if (m_picker) {
         connect(m_picker, &FilePicker::fileSelected, this, [this](const QString &path) {
             openFile(path);
@@ -154,10 +231,20 @@ Backend::Backend(FilePicker *picker, QObject *parent)
         if (!m_parsed.filePath.isEmpty() && QFileInfo::exists(m_parsed.filePath))
             reload();
     });
+
+    loadRecentFiles();
 }
 
 Backend::~Backend() {
     unmapFile();
+}
+
+const uint8_t *Backend::rawData() const {
+    if (m_mapped)
+        return reinterpret_cast<const uint8_t *>(m_mapped);
+    if (!m_fallbackBuffer.isEmpty())
+        return reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
+    return nullptr;
 }
 
 void Backend::unmapFile() {
@@ -170,6 +257,8 @@ void Backend::unmapFile() {
     if (m_file.isOpen())
         m_file.close();
     m_fallbackBuffer.clear();
+    m_hasSearchMatch = false;
+    m_lastSearchOffset = 0;
 }
 
 bool Backend::openFile(const QString &path) {
@@ -203,7 +292,6 @@ bool Backend::openFile(const QString &path) {
         ptr = reinterpret_cast<const uint8_t *>(m_mapped);
         m_mappedSize = static_cast<size_t>(sz);
     } else {
-        // Fallback for special filesystems where mmap is unsupported.
         m_fallbackBuffer = m_file.readAll();
         ptr = reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
         m_mappedSize = static_cast<size_t>(m_fallbackBuffer.size());
@@ -303,6 +391,127 @@ bool Backend::jumpToAddress(const QString &expr) {
     return false;
 }
 
+bool Backend::searchHex(const QString &query, bool backwards) {
+    const uint8_t *ptr = rawData();
+    if (!ptr || m_mappedSize == 0)
+        return false;
+
+    QVector<int> pattern;
+    if (!parseSearchPattern(query, &pattern)) {
+        setError(tr("Enter a hex pattern (e.g. 7f 45 ?? 46) or text to search."));
+        return false;
+    }
+    const size_t patLen = static_cast<size_t>(pattern.size());
+    if (patLen > m_mappedSize) {
+        setError(tr("Pattern is larger than the file."));
+        return false;
+    }
+
+    const size_t maxStart = m_mappedSize - patLen;
+    size_t startPos = 0;
+    const bool sameQuery = m_hasSearchMatch && (query.trimmed() == m_lastSearchQuery);
+
+    if (!backwards) {
+        startPos = sameQuery ? std::min(static_cast<size_t>(m_lastSearchOffset) + 1, maxStart) : 0;
+        for (size_t i = startPos; i <= maxStart; ++i) {
+            if (matchAt(ptr, i, pattern)) {
+                m_hasSearchMatch = true;
+                m_lastSearchQuery = query.trimmed();
+                m_lastSearchOffset = i;
+                emit searchChanged();
+                jumpToOffset(i);
+                setStatus(tr("Match at offset %1").arg(formatHex64(i)));
+                return true;
+            }
+        }
+        // Wrap around from offset 0.
+        for (size_t i = 0; i < startPos && i <= maxStart; ++i) {
+            if (matchAt(ptr, i, pattern)) {
+                m_hasSearchMatch = true;
+                m_lastSearchQuery = query.trimmed();
+                m_lastSearchOffset = i;
+                emit searchChanged();
+                jumpToOffset(i);
+                setStatus(tr("Match at offset %1 (wrapped)").arg(formatHex64(i)));
+                return true;
+            }
+        }
+    } else {
+        size_t pos = sameQuery && m_lastSearchOffset > 0
+                         ? std::min(static_cast<size_t>(m_lastSearchOffset) - 1, maxStart)
+                         : maxStart;
+        for (size_t step = 0; step <= maxStart; ++step) {
+            if (matchAt(ptr, pos, pattern)) {
+                m_hasSearchMatch = true;
+                m_lastSearchQuery = query.trimmed();
+                m_lastSearchOffset = pos;
+                emit searchChanged();
+                jumpToOffset(pos);
+                setStatus(tr("Match at offset %1").arg(formatHex64(pos)));
+                return true;
+            }
+            pos = (pos == 0) ? maxStart : (pos - 1);
+        }
+    }
+
+    setError(tr("No match found for \"%1\".").arg(query.trimmed()));
+    return false;
+}
+
+QVariantMap Backend::inspectOffset(qulonglong offset) const {
+    QVariantMap out;
+    const uint8_t *ptr = rawData();
+    if (!ptr || offset >= m_mappedSize)
+        return out;
+
+    const size_t avail = m_mappedSize - static_cast<size_t>(offset);
+    const uint8_t *p = ptr + offset;
+
+    out.insert("offsetHex", formatHex64(offset));
+    uint64_t va = 0;
+    out.insert("vaHex", m_parsed.offsetToVa(offset, &va) ? formatHex64(va) : QString("—"));
+    const QString sec = m_parsed.sectionForOffset(offset);
+    out.insert("section", sec.isEmpty() ? QString("—") : sec);
+
+    out.insert("u8", QString::number(p[0]));
+    out.insert("i8", QString::number(static_cast<int8_t>(p[0])));
+    out.insert("bin8", QString("%1").arg(p[0], 8, 2, QChar('0')));
+
+    if (avail >= 2) {
+        const uint16_t le16 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+        const uint16_t be16 = (static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]);
+        out.insert("u16LE", QString::number(le16));
+        out.insert("i16LE", QString::number(static_cast<int16_t>(le16)));
+        out.insert("u16BE", QString::number(be16));
+    }
+    if (avail >= 4) {
+        const uint32_t le32 = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8)
+                            | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        const uint32_t be32 = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16)
+                            | (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        float f32 = 0.0f;
+        std::memcpy(&f32, &le32, 4);
+        out.insert("u32LE", QString::number(le32) + " (0x" + QString::number(le32, 16) + ")");
+        out.insert("i32LE", QString::number(static_cast<int32_t>(le32)));
+        out.insert("u32BE", QString::number(be32));
+        out.insert("f32LE", QString::number(f32, 'g', 7));
+    }
+    if (avail >= 8) {
+        uint64_t le64 = 0, be64 = 0;
+        for (int i = 0; i < 8; ++i) {
+            le64 |= static_cast<uint64_t>(p[i]) << (i * 8);
+            be64 = (be64 << 8) | static_cast<uint64_t>(p[i]);
+        }
+        double f64 = 0.0;
+        std::memcpy(&f64, &le64, 8);
+        out.insert("u64LE", QString("0x%1").arg(le64, 0, 16));
+        out.insert("i64LE", QString::number(static_cast<qint64>(le64)));
+        out.insert("u64BE", QString("0x%1").arg(be64, 0, 16));
+        out.insert("f64LE", QString::number(f64, 'g', 10));
+    }
+    return out;
+}
+
 void Backend::copyText(const QString &text, const QString &label) {
     if (auto *cb = QGuiApplication::clipboard())
         cb->setText(text);
@@ -342,11 +551,41 @@ void Backend::setStatus(const QString &msg) {
     emit feedbackChanged();
 }
 
+void Backend::loadRecentFiles() {
+    m_recentFiles.clear();
+    QFile f(m_recentPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isArray())
+        return;
+    for (const auto &v : doc.array()) {
+        const QString p = v.toString();
+        if (!p.isEmpty() && QFileInfo::exists(p) && !m_recentFiles.contains(p))
+            m_recentFiles.append(p);
+    }
+}
+
+void Backend::saveRecentFiles() const {
+    if (m_recentPath.isEmpty())
+        return;
+    QDir().mkpath(QFileInfo(m_recentPath).absolutePath());
+    QJsonArray arr;
+    for (const QString &p : m_recentFiles)
+        arr.append(p);
+    QSaveFile f(m_recentPath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(QJsonDocument(arr).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
+}
+
 void Backend::recordRecentFile(const QString &path) {
     m_recentFiles.removeAll(path);
     m_recentFiles.prepend(path);
     while (m_recentFiles.size() > 8)
         m_recentFiles.removeLast();
+    saveRecentFiles();
     emit recentFilesChanged();
 }
 
@@ -372,12 +611,14 @@ void Backend::rebuildFilteredSymbols() {
             continue;
         if (!needle.isEmpty()
             && !sym.name.contains(needle, Qt::CaseInsensitive)
+            && !sym.rawName.contains(needle, Qt::CaseInsensitive)
             && !sym.library.contains(needle, Qt::CaseInsensitive)
             && !sym.section.contains(needle, Qt::CaseInsensitive)) {
             continue;
         }
         QVariantMap map;
         map.insert("name", sym.name);
+        map.insert("rawName", sym.rawName);
         map.insert("library", sym.library);
         map.insert("kind", sym.kind);
         map.insert("type", sym.type);
@@ -412,10 +653,7 @@ void Backend::setMinStringLength(int len) {
     if (m_minStringLength == clamped)
         return;
     m_minStringLength = clamped;
-    if (m_mappedSize > 0) {
-        const uint8_t *ptr = m_mapped
-                                 ? reinterpret_cast<const uint8_t *>(m_mapped)
-                                 : reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
+    if (const uint8_t *ptr = rawData(); ptr && m_mappedSize > 0) {
         m_parsed.strings = BinaryParser::extractStrings(ptr, m_mappedSize, m_parsed, m_minStringLength);
         emit binaryChanged();
     }
@@ -463,6 +701,11 @@ QVariantMap Backend::summary() const {
     m.insert("imageBaseHex", formatHex64(m_parsed.imageBase));
     m.insert("interpreter", m_parsed.interpreter);
     m.insert("subsystem", m_parsed.subsystem);
+    m.insert("buildId", m_parsed.buildId);
+    m.insert("abiTag", m_parsed.abiTag);
+    m.insert("isaLevel", m_parsed.isaLevel);
+    m.insert("compileTime", m_parsed.compileTime);
+    m.insert("imphash", m_parsed.imphash);
     m.insert("stripped", m_parsed.stripped);
     m.insert("overallEntropy", m_parsed.overallEntropy);
     m.insert("neededLibraries", m_parsed.neededLibraries);

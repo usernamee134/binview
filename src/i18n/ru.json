@@ -66,5 +66,12 @@
   "%n symbols": { "one": "%n символ", "few": "%n символа", "many": "%n символов", "other": "%n символов" },
   "%n strings": { "one": "%n строка", "few": "%n строки", "many": "%n строк", "other": "%n строк" },
   "Copied to clipboard.": "Скопировано в буфер обмена.",
-  "Copied %1 to clipboard.": "Скопировано (%1) в буфер обмена."
+  "Copied %1 to clipboard.": "Скопировано (%1) в буфер обмена.",
+  "ABI Tag": "ABI-тег",
+  "ISA Level": "Уровень ISA",
+  "Compile Time": "Время сборки",
+  "Go to offset / VA": "Смещение или VA",
+  "Find hex (7f 45 ??) or text": "Поиск hex (7f 45 ??) или текста",
+  "Data Inspector": "Инспектор данных",
+  "Search hex bytes or text in Hex view": "Поиск байтов или текста в Hex"
 }

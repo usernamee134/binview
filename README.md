@@ -8,12 +8,12 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target f
 
 ## Features
 
-- **Native Binary Parsing (`mmap`)**: Parses ELF headers, program headers, section headers, `PT_DYNAMIC`, `.dynsym`/`.symtab`, and PE DOS/COFF/Optional headers, sections, Import Directory Table, and Export Directory Table with strict bounds checking.
-- **First-Principles Security Mitigations**: Computes `PIE`, `NX`, `RELRO` (Full/Partial/None), `Stack Canary`, `FORTIFY`, `RPATH/RUNPATH` for ELF and `ASLR`, `HighEntropyVA`, `DEP/NX`, `CFG`, `NoSEH`, `Authenticode`, `.NET/CLR` for PE directly from binary structures.
+- **Native Binary Parsing (`mmap`)**: Parses ELF32/ELF64 (LE/BE), PE32/PE32+ (`.exe`/`.dll`), Mach-O 64-bit, and raw binaries natively in C++ with strict bounds checking. Extracts GNU Build ID, ABI tag, x86-64 ISA level, PE compile timestamp, and PE **imphash**.
+- **First-Principles Security Hardening Audit**: Computes `PIE`, `NX`, `RELRO` (Full/Partial/None), `Stack Canary`, `FORTIFY`, **Intel CET (`IBT` + `SHSTK`)**, **ARM64 (`BTI` + `PAC`)**, `TEXTREL`, `RPATH/RUNPATH` for ELF; `ASLR`, `HighEntropyVA`, `DEP/NX`, `CFG`, `CET: SHSTK`, `NoSEH`, `Authenticode`, `.NET/CLR` for PE; and `PIE` / `NX Stack` / `NX Heap` for Mach-O.
 - **Shannon Entropy & Section Map**: Calculates overall and per-section entropy, renders a 128-bucket entropy graph with a `7.2` packed/encrypted threshold line, and provides a clickable proportional section map.
-- **Fast Filterable Symbols & Strings**: Extracts ASCII and UTF-16LE strings with section and virtual-address mapping; filters imports, exports, and symbols interactively.
-- **Virtualized `mmap` Hex Viewer**: Zero-copy 16-bytes-per-row hex + ASCII viewer with `Ctrl+G` jump by virtual address (`VA`) or file offset, section jump chips, and one-click copy as Hex, C array, or Python `bytes`.
-- **Omarchy Native**: Follows Omarchy's active accent color, Hyprland corner radius, and language (`en`, `ru`, `da`) live; opens files via `xdg-desktop-portal`, drag-and-drop, or CLI argument, and auto-reloads on recompile.
+- **C++ Demangling & Fast Filtering**: Demangles C++ symbols natively via `abi::__cxa_demangle`, extracts ASCII and UTF-16LE strings with section and VA mapping, and filters interactively in GUI or via `--filter` in CLI.
+- **Virtualized `mmap` Hex Viewer & Data Inspector**: Zero-copy hex + ASCII viewer with `Ctrl+G` jump by VA/offset, `Ctrl+F` hex wildcard (`7f 45 ?? 46`) or text search, `Offset / VA` column toggle, live LE/BE Data Inspector (`uint8`–`uint64`, `float32`/`float64`), and copy as Hex, C array, or Python `bytes`.
+- **Omarchy Native**: Follows Omarchy's active accent color, Hyprland corner radius, and language (`en`, `ru`, `da`) live; opens via `xdg-desktop-portal`, drag-and-drop, persistent recent files, or CLI, and auto-reloads on recompile.
 
 ## Keyboard Shortcuts
 
@@ -22,6 +22,7 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target f
 | `Ctrl+O` | Open binary file (via xdg-desktop-portal) |
 | `1` – `5` | Switch tabs (Overview / Sections / Symbols / Strings / Hex) |
 | `Ctrl+G` | Jump to file offset or virtual address (`VA`) in Hex |
+| `Ctrl+F` | Search hex bytes (`7f 45 ?? 46`) or text in Hex |
 | `R` | Reload current file |
 | `J` | Copy JSON summary to clipboard |
 | `?` | Toggle shortcut overlay |
@@ -35,6 +36,8 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target f
 ```sh
 binview ./chall                        # Compact report directly in terminal
 binview ./chall --all                  # Full symbols + strings in pager (less -R)
+binview ./chall --strings --filter http # Filtered strings in pager
+binview ./chall --hex 0x1000 128       # Hex + ASCII dump from VA or offset
 binview ./chall --json                 # JSON report in pager (pipes raw automatically)
 binview ./chall --json -P              # Force JSON straight to terminal stdout
 binview --gui ./chall                  # Force Qt Quick GUI window from terminal

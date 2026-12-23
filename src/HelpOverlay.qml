@@ -55,6 +55,7 @@ Rectangle {
                     { key: "Ctrl + O", desc: qsTr("Open binary file") },
                     { key: "1 – 5", desc: qsTr("Switch tabs (Overview / Sections / Symbols / Strings / Hex)") },
                     { key: "Ctrl + G", desc: qsTr("Jump to offset or virtual address") },
+                    { key: "Ctrl + F", desc: qsTr("Search hex bytes or text in Hex view") },
                     { key: "R", desc: qsTr("Reload current file") },
                     { key: "J", desc: qsTr("Copy JSON summary") },
                     { key: "?", desc: qsTr("Toggle shortcut help") },

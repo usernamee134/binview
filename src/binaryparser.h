@@ -35,11 +35,12 @@ struct BinarySegment {
 };
 
 struct BinarySymbol {
-    QString name;
-    QString library;   // DLL name for PE imports, or empty for ELF
-    QString kind;      // "Import", "Export", "Symbol"
-    QString type;      // "FUNC", "OBJECT", "ORDINAL", etc.
-    QString binding;   // "GLOBAL", "LOCAL", "WEAK"
+    QString name;          // Demangled display name when applicable
+    QString rawName;       // Original symbol table name
+    QString library;       // DLL / dylib name for PE/Mach-O imports
+    QString kind;          // "Import", "Export", "Symbol"
+    QString type;          // "FUNC", "OBJECT", "ORDINAL", etc.
+    QString binding;       // "GLOBAL", "LOCAL", "WEAK"
     QString section;
     uint64_t address = 0;
     uint64_t size = 0;
@@ -76,19 +77,24 @@ struct ParsedBinary {
     QString sha256;
     QString md5;
 
-    QString format;       // "ELF64", "ELF32", "PE32+", "PE32", "Raw"
-    QString fileType;     // "Executable", "PIE Executable", "Shared Object", "DLL", etc.
-    QString architecture; // "x86-64", "x86", "ARM64", "ARM", "RISC-V", ...
+    QString format;       // "ELF64", "ELF32", "PE32+", "PE32", "Mach-O 64", "Raw"
+    QString fileType;     // "PIE Executable", "Shared Object (.so)", "DLL", ...
+    QString architecture; // "x86-64", "x86", "ARM64", ...
     QString endianness;   // "Little-Endian" / "Big-Endian"
     uint64_t entryPoint = 0;
     uint64_t imageBase = 0;
     QString interpreter;  // ELF PT_INTERP
     QString subsystem;    // PE subsystem
+    QString buildId;      // ELF NT_GNU_BUILD_ID hex
+    QString abiTag;       // ELF NT_GNU_ABI_TAG (e.g. "Linux 4.4.0")
+    QString isaLevel;     // ELF x86-64 ISA level (e.g. "x86-64-v1 (baseline)")
+    QString compileTime;  // PE TimeDateStamp UTC ISO string
+    QString imphash;      // PE import table MD5 hash
     bool stripped = false;
     double overallEntropy = 0.0;
 
     QStringList neededLibraries;
-    QVector<double> entropyProfile; // Up to 128 normalized buckets (0.0 .. 8.0)
+    QVector<double> entropyProfile; // Up to 128 buckets (0.0 .. 8.0)
     QVector<BinarySection> sections;
     QVector<BinarySegment> segments;
     QVector<BinarySymbol> symbols;
@@ -106,6 +112,7 @@ public:
     static ParsedBinary parseMemory(const uint8_t *data, size_t size,
                                     const QString &filePath = {},
                                     int minStringLength = 4);
+    static QString demangleSymbol(const QString &raw);
     static double shannonEntropy(const uint8_t *data, size_t size);
     static QVector<double> computeEntropyProfile(const uint8_t *data, size_t size, int buckets = 128);
     static QVector<ExtractedString> extractStrings(const uint8_t *data, size_t size,

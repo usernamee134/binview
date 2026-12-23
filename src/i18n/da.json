@@ -66,5 +66,12 @@
   "%n symbols": { "one": "%n symbol", "other": "%n symboler" },
   "%n strings": { "one": "%n streng", "other": "%n strenge" },
   "Copied to clipboard.": "Kopieret til udklipsholder.",
-  "Copied %1 to clipboard.": "Kopierede %1 til udklipsholder."
+  "Copied %1 to clipboard.": "Kopierede %1 til udklipsholder.",
+  "ABI Tag": "ABI-tag",
+  "ISA Level": "ISA-niveau",
+  "Compile Time": "Kompileringstid",
+  "Go to offset / VA": "Gå til offset / VA",
+  "Find hex (7f 45 ??) or text": "Find hex (7f 45 ??) eller tekst",
+  "Data Inspector": "Datainspektør",
+  "Search hex bytes or text in Hex view": "Søg efter hex-bytes eller tekst i Hex"
 }

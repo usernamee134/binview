@@ -39,6 +39,15 @@ ApplicationWindow {
         }
     }
     Shortcut {
+        sequence: "Ctrl+F"
+        context: Qt.ApplicationShortcut
+        enabled: backend.loaded
+        onActivated: {
+            backend.activeTab = 4
+            hexPane.focusSearch()
+        }
+    }
+    Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
         onActivated: {
@@ -215,7 +224,7 @@ ApplicationWindow {
 
                     Item { Layout.fillWidth: true }
 
-                    // Quick mitigation badges in the tab bar.
+                    // Quick mitigation badges in the tab bar (compact names so all 7 fit).
                     RowLayout {
                         spacing: 4
                         Repeater {
@@ -223,7 +232,7 @@ ApplicationWindow {
                             delegate: Rectangle {
                                 required property var modelData
                                 required property int index
-                                visible: index < 5
+                                visible: index < 7 && modelData.level !== "info"
                                 radius: Math.min(3, theme.radius)
                                 color: modelData.level === "good" ? "#172b1f"
                                      : (modelData.level === "warn" ? "#2d2616"
@@ -234,7 +243,10 @@ ApplicationWindow {
                                 Label {
                                     id: badgeTxt
                                     anchors.centerIn: parent
-                                    text: modelData.name + ": " + modelData.status
+                                    text: {
+                                        var n = modelData.name.replace("Stack ", "").replace("CET: ", "")
+                                        return n + (modelData.status === "Enabled" ? "" : (": " + modelData.status))
+                                    }
                                     font.pixelSize: 10
                                     font.bold: true
                                     color: modelData.level === "good" ? "#5be08b"
@@ -324,6 +336,54 @@ ApplicationWindow {
                             verticalAlignment: Text.AlignVCenter
                         }
                         onClicked: backend.openFileDialog()
+                    }
+
+                    // Clickable recent files list.
+                    ColumnLayout {
+                        visible: backend.recentFiles.length > 0
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.topMargin: 12
+                        Layout.preferredWidth: 460
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("Recent files")
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: "#8a8a9c"
+                        }
+
+                        Repeater {
+                            model: backend.recentFiles
+                            delegate: Rectangle {
+                                required property string modelData
+                                Layout.fillWidth: true
+                                height: 32
+                                radius: Math.min(4, theme.radius)
+                                color: recentHover.hovered ? "#22222c" : "#16161d"
+                                border.width: 1
+                                border.color: recentHover.hovered ? theme.accent : "#272733"
+
+                                HoverHandler { id: recentHover; cursorShape: Qt.PointingHandCursor }
+
+                                Label {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: modelData
+                                    font.pixelSize: 11
+                                    font.family: "monospace"
+                                    color: "#d4d4e2"
+                                    elide: Text.ElideMiddle
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: backend.openFile(modelData)
+                                }
+                            }
+                        }
                     }
                 }
             }

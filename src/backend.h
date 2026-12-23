@@ -22,6 +22,7 @@ public:
     enum Roles {
         OffsetRole = Qt::UserRole + 1,
         OffsetHexRole,
+        VaHexRole,
         HexBytesRole,
         AsciiRole,
         SectionRole,
@@ -66,7 +67,9 @@ class Backend : public QObject {
     Q_PROPERTY(HexModel *hexModel READ hexModel CONSTANT)
     Q_PROPERTY(int activeTab READ activeTab WRITE setActiveTab NOTIFY activeTabChanged)
     Q_PROPERTY(int hexJumpRow READ hexJumpRow NOTIFY hexJumpRequested)
+    Q_PROPERTY(qulonglong lastSearchOffset READ lastSearchOffset NOTIFY searchChanged)
     Q_PROPERTY(QString symbolFilter READ symbolFilter WRITE setSymbolFilter NOTIFY symbolsFilterChanged)
+    QString symbolKindFilter() const { return m_symbolKindFilter; }
     Q_PROPERTY(QString symbolKindFilter READ symbolKindFilter WRITE setSymbolKindFilter NOTIFY symbolsFilterChanged)
     Q_PROPERTY(QString stringFilter READ stringFilter WRITE setStringFilter NOTIFY stringsFilterChanged)
     Q_PROPERTY(QString stringEncodingFilter READ stringEncodingFilter WRITE setStringEncodingFilter NOTIFY stringsFilterChanged)
@@ -76,7 +79,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY feedbackChanged)
 
 public:
-    explicit Backend(FilePicker *picker = nullptr, QObject *parent = nullptr);
+    explicit Backend(FilePicker *picker = nullptr, const QString &recentPath = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     bool loaded() const { return m_parsed.valid; }
@@ -95,10 +98,10 @@ public:
     int activeTab() const { return m_activeTab; }
     void setActiveTab(int tab);
     int hexJumpRow() const { return m_hexJumpRow; }
+    qulonglong lastSearchOffset() const { return m_lastSearchOffset; }
 
     QString symbolFilter() const { return m_symbolFilter; }
     void setSymbolFilter(const QString &filter);
-    QString symbolKindFilter() const { return m_symbolKindFilter; }
     void setSymbolKindFilter(const QString &kind);
 
     QString stringFilter() const { return m_stringFilter; }
@@ -118,6 +121,8 @@ public:
     Q_INVOKABLE bool reload();
     Q_INVOKABLE void jumpToOffset(qulonglong offset);
     Q_INVOKABLE bool jumpToAddress(const QString &expr);
+    Q_INVOKABLE bool searchHex(const QString &query, bool backwards = false);
+    Q_INVOKABLE QVariantMap inspectOffset(qulonglong offset) const;
     Q_INVOKABLE void copyText(const QString &text, const QString &label = {});
     Q_INVOKABLE void copyHexRow(int row, const QString &style);
     Q_INVOKABLE void copyJsonSummary();
@@ -125,6 +130,8 @@ public:
 
     QJsonObject toJsonObject() const;
     const ParsedBinary &parsed() const { return m_parsed; }
+    const uint8_t *rawData() const;
+    size_t rawSize() const { return m_mappedSize; }
 
 signals:
     void binaryChanged();
@@ -132,6 +139,7 @@ signals:
     void stringsFilterChanged();
     void activeTabChanged();
     void hexJumpRequested(int row);
+    void searchChanged();
     void recentFilesChanged();
     void feedbackChanged();
 
@@ -139,11 +147,14 @@ private:
     void unmapFile();
     void rebuildFilteredSymbols();
     void rebuildFilteredStrings();
+    void loadRecentFiles();
+    void saveRecentFiles() const;
     void recordRecentFile(const QString &path);
     void setError(const QString &msg);
     void setStatus(const QString &msg);
 
     FilePicker *m_picker = nullptr;
+    QString m_recentPath;
     QFile m_file;
     uchar *m_mapped = nullptr;
     size_t m_mappedSize = 0;
@@ -157,6 +168,9 @@ private:
 
     int m_activeTab = 0;
     int m_hexJumpRow = 0;
+    qulonglong m_lastSearchOffset = 0;
+    bool m_hasSearchMatch = false;
+    QString m_lastSearchQuery;
 
     QString m_symbolFilter;
     QString m_symbolKindFilter = "All";

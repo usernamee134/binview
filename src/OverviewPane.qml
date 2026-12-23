@@ -122,12 +122,78 @@ ScrollView {
                         }
                     }
 
+                    RowLayout {
+                        visible: (root.info.abiTag || "") !== ""
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { Layout.preferredWidth: 120; text: qsTr("ABI Tag"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { Layout.fillWidth: true; text: root.info.abiTag || ""; font.pixelSize: 12; color: "#d4d4e0" }
+                    }
+
+                    RowLayout {
+                        visible: (root.info.isaLevel || "") !== ""
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { Layout.preferredWidth: 120; text: qsTr("ISA Level"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { Layout.fillWidth: true; text: root.info.isaLevel || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                    }
+
+                    RowLayout {
+                        visible: (root.info.compileTime || "") !== ""
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { Layout.preferredWidth: 120; text: qsTr("Compile Time"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { Layout.fillWidth: true; text: root.info.compileTime || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                    }
+
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#24242f" }
 
-                    // Hashes (click to copy).
+                    // Hashes & Build ID / Imphash (click to copy).
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 4
+
+                        RowLayout {
+                            visible: (root.info.buildId || "") !== ""
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Label { Layout.preferredWidth: 62; text: "Build ID"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label {
+                                Layout.fillWidth: true
+                                text: root.info.buildId || ""
+                                font.pixelSize: 11
+                                font.family: "monospace"
+                                color: "#c4c4d2"
+                                elide: Text.ElideMiddle
+                            }
+                            ToolButton {
+                                text: qsTr("Copy")
+                                implicitHeight: 24
+                                font.pixelSize: 10
+                                onClicked: backend.copyText(root.info.buildId || "", "Build ID")
+                            }
+                        }
+
+                        RowLayout {
+                            visible: (root.info.imphash || "") !== ""
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Label { Layout.preferredWidth: 62; text: "Imphash"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label {
+                                Layout.fillWidth: true
+                                text: root.info.imphash || ""
+                                font.pixelSize: 11
+                                font.family: "monospace"
+                                color: "#c4c4d2"
+                                elide: Text.ElideMiddle
+                            }
+                            ToolButton {
+                                text: qsTr("Copy")
+                                implicitHeight: 24
+                                font.pixelSize: 10
+                                onClicked: backend.copyText(root.info.imphash || "", "Imphash")
+                            }
+                        }
 
                         RowLayout {
                             Layout.fillWidth: true
