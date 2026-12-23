@@ -57,6 +57,15 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-macho-fat.bin"), synth::buildSyntheticMachOFat());
     bad += !writeSeed(dir, QStringLiteral("synth-macho-fat64.bin"), synth::buildSyntheticMachOFat64());
     bad += !writeSeed(dir, QStringLiteral("synth-elf32"), synth::buildSyntheticElf32());
+    // Toolchain and packer seeds. A corpus scraped from /usr/bin holds Go and
+    // Rust binaries but no UPX-packed or PyInstaller file at all, and no
+    // mutation is going to invent a 14-byte Go magic or an 8-byte MEI cookie.
+    bad += !writeSeed(dir, QStringLiteral("synth-go"), synth::buildGoElf64());
+    bad += !writeSeed(dir, QStringLiteral("synth-go-stripped"), synth::buildGoElf64("go1.22.3", false));
+    bad += !writeSeed(dir, QStringLiteral("synth-rust-legacy"), synth::buildRustMangledElf64(false));
+    bad += !writeSeed(dir, QStringLiteral("synth-rust-v0"), synth::buildRustMangledElf64(true));
+    bad += !writeSeed(dir, QStringLiteral("synth-upx-packed"), synth::buildUpxPackedElf64());
+    bad += !writeSeed(dir, QStringLiteral("synth-pyinstaller"), synth::buildPyInstallerElf64());
 
     // Extended numbering is unreachable by mutation: it needs e_shnum 0 against
     // a non-zero e_shoff, 0xffff in e_shstrndx and in e_phnum, and a section

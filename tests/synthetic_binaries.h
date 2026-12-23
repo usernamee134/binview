@@ -8,6 +8,7 @@
 // so without a real PE and Mach-O seed those two parsers are never reached.
 
 #include <QByteArray>
+#include <QVector>
 #include <cstdint>
 #include <cstring>
 
@@ -706,6 +707,252 @@ inline QByteArray buildExtendedNumberingElf64(const ExtendedNumberingOptions &op
     for (int i = 0; i < 0x40; ++i)
         e[textOff + i] = static_cast<char>(0x90 + (i & 0x0f));
     return e;
+}
+
+// Shared skeleton for the toolchain fixtures below: an ELF64 shared object with
+// a section header table whose entries the caller fills in. The real Go, Rust
+// and GCC samples on this machine are all ELF64, so the fixtures only differ
+// from each other in which sections and payload bytes they carry.
+struct Elf64Builder {
+    QByteArray shstr{QByteArray(1, '\0')};
+    QByteArray payload;
+    struct Sec {
+        uint32_t nameOff = 0;
+        uint32_t type = 1;   // SHT_PROGBITS
+        uint64_t flags = 2;  // SHF_ALLOC
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint32_t link = 0;
+        uint64_t entsize = 0;
+    };
+    QVector<Sec> sections{Sec{}}; // index 0 is always SHT_NULL
+    uint16_t eType = 3;           // ET_DYN
+
+    // Appends a NUL-terminated name to .shstrtab and returns its offset.
+    uint32_t addName(const char *name) {
+        const uint32_t off = static_cast<uint32_t>(shstr.size());
+        shstr.append(name, static_cast<qsizetype>(std::strlen(name)));
+        shstr.append('\0');
+        return off;
+    }
+
+    // Appends bytes to the payload blob, 16-byte aligned, and returns the
+    // offset they will land at once build() has laid the file out.
+    int addPayload(const QByteArray &bytes) {
+        while (payload.size() % 16 != 0)
+            payload.append('\0');
+        const int off = static_cast<int>(payload.size());
+        payload.append(bytes);
+        return off;
+    }
+
+    QByteArray build() const {
+        const int nsec = static_cast<int>(sections.size()) + 1; // + .shstrtab
+        const int shoff = 0x40;
+        const int shstrOff = shoff + nsec * 64;
+        const int payloadOff = (shstrOff + static_cast<int>(shstr.size()) + 15) & ~15;
+
+        QByteArray e(payloadOff + static_cast<int>(payload.size()), '\0');
+        std::memcpy(e.data(), "\x7f""ELF", 4);
+        e[4] = 2; // ELFCLASS64
+        e[5] = 1; // ELFDATA2LSB
+        e[6] = 1; // EV_CURRENT
+        putU16(e, 16, eType);
+        putU16(e, 18, 0x3e); // EM_X86_64
+        putU64(e, 40, static_cast<uint64_t>(shoff));
+        putU16(e, 58, 64);
+        putU16(e, 60, static_cast<uint16_t>(nsec));
+        putU16(e, 62, static_cast<uint16_t>(nsec - 1)); // .shstrtab is last
+
+        for (int i = 0; i < sections.size(); ++i) {
+            const Sec &s = sections[i];
+            const int b = shoff + i * 64;
+            putU32(e, b, s.nameOff);
+            putU32(e, b + 4, s.type);
+            putU64(e, b + 8, s.flags);
+            putU64(e, b + 24, s.offset == 0 && s.size == 0
+                                  ? 0
+                                  : static_cast<uint64_t>(payloadOff) + s.offset);
+            putU64(e, b + 32, s.size);
+            putU32(e, b + 40, s.link);
+            putU64(e, b + 56, s.entsize);
+        }
+        const int shstrSec = shoff + (nsec - 1) * 64;
+        putU32(e, shstrSec + 4, 3); // SHT_STRTAB
+        putU64(e, shstrSec + 24, static_cast<uint64_t>(shstrOff));
+        putU64(e, shstrSec + 32, static_cast<uint64_t>(shstr.size()));
+
+        std::memcpy(e.data() + shstrOff, shstr.constData(), static_cast<size_t>(shstr.size()));
+        if (!payload.isEmpty())
+            std::memcpy(e.data() + payloadOff, payload.constData(), static_cast<size_t>(payload.size()));
+        return e;
+    }
+};
+
+// Go's buildinfo blob: the 14-byte magic, ptrSize, the inline-strings flag,
+// sixteen bytes the pre-1.18 encoding used for pointers, then the version and
+// the module info as uvarint-prefixed strings. /usr/bin/go on this machine has
+// exactly this shape, so the fixture pins the decoder for machines without Go.
+inline QByteArray buildGoBuildinfoBlob(const char *goVersion) {
+    QByteArray blob("\xff" " Go buildinf:", 14);
+    blob.append('\x08'); // ptrSize
+    blob.append('\x02'); // flagsVersionInl
+    blob.append(16, '\0');
+    const qsizetype len = static_cast<qsizetype>(std::strlen(goVersion));
+    blob.append(static_cast<char>(len & 0x7f)); // uvarint, one byte for len < 128
+    blob.append(goVersion, len);
+    blob.append('\0'); // empty module info
+    return blob;
+}
+
+// ELF64 Go executable: .go.buildinfo plus the .gopclntab and .note.go.buildid
+// sections the toolchain always emits. Without the buildinfo section only the
+// supporting signals are left, which is what a section-stripped Go binary looks
+// like.
+inline QByteArray buildGoElf64(const char *goVersion = "go1.22.3", bool withBuildinfo = true) {
+    Elf64Builder b;
+    b.eType = 2; // ET_EXEC: Go links non-PIE by default on Linux
+    if (withBuildinfo) {
+        const QByteArray blob = buildGoBuildinfoBlob(goVersion);
+        const int off = b.addPayload(blob);
+        b.sections.append({b.addName(".go.buildinfo"), 1, 2,
+                           static_cast<uint64_t>(off), static_cast<uint64_t>(blob.size()), 0, 0});
+    }
+    const int pclnOff = b.addPayload(QByteArray(256, '\x5a'));
+    b.sections.append({b.addName(".gopclntab"), 1, 2, static_cast<uint64_t>(pclnOff), 256, 0, 0});
+    const int noteOff = b.addPayload(QByteArray("\x04\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00Go\0\0", 16));
+    b.sections.append({b.addName(".note.go.buildid"), 7, 2, static_cast<uint64_t>(noteOff), 16, 0, 0});
+    return b.build();
+}
+
+// ELF64 carrying one legacy-mangled Rust symbol and nothing else: no .comment
+// banner, no std paths. Every Rust binary in /usr/bin here is stripped down to
+// .dynsym and holds no mangled name at all, so this is the only way to reach
+// the "17h" + 16 hex + "E" branch.
+inline QByteArray buildRustMangledElf64(bool v0Scheme = false) {
+    Elf64Builder b;
+    const char *sym = v0Scheme
+        ? "_RNvNtCse90kYqU4tfB_3std5alloc8rust_oom"
+        : "_ZN4core3fmt9Formatter3pad17h0123456789abcdefE";
+
+    QByteArray strtab(1, '\0');
+    const uint32_t nameOff = static_cast<uint32_t>(strtab.size());
+    strtab.append(sym, static_cast<qsizetype>(std::strlen(sym)));
+    strtab.append('\0');
+    const int strOff = b.addPayload(strtab);
+
+    QByteArray symtab(2 * 24, '\0'); // index 0 is the reserved null entry
+    QByteArray one(24, '\0');
+    putU32(one, 0, nameOff);
+    one[4] = 0x12; // GLOBAL | FUNC
+    putU16(one, 6, 1);
+    putU64(one, 8, 0x401000ULL);
+    std::memcpy(symtab.data() + 24, one.constData(), 24);
+    const int symOff = b.addPayload(symtab);
+
+    const uint32_t strSecIdx = 1;
+    b.sections.append({b.addName(".strtab"), 3, 0,
+                       static_cast<uint64_t>(strOff), static_cast<uint64_t>(strtab.size()), 0, 0});
+    b.sections.append({b.addName(".symtab"), 2, 0,
+                       static_cast<uint64_t>(symOff), static_cast<uint64_t>(symtab.size()), strSecIdx, 24});
+    return b.build();
+}
+
+// UPX-packed ELF64. No real UPX sample exists on this machine and upx is not
+// installed, so this reproduces the layout from UPX's own format: section
+// headers stripped (e_shoff = 0), the l_info magic right behind the headers,
+// the stub's $Info/$Id banners, and the PackHeader closing the file. Because it
+// is hand-built it proves the detector fires on that layout, not that the
+// layout matches every UPX release.
+inline QByteArray buildUpxPackedElf64() {
+    // 192 KiB so that the two 64 KiB edge windows do not overlap: the l_info
+    // magic is only in the first and the PackHeader only in the last.
+    constexpr int kSize = 0x30000;
+    QByteArray e(kSize, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 2;
+    e[5] = 1;
+    e[6] = 1;
+    putU16(e, 16, 2);    // ET_EXEC
+    putU16(e, 18, 0x3e); // EM_X86_64
+    putU64(e, 24, 0x400120ULL);
+    putU64(e, 32, 64);   // e_phoff
+    putU64(e, 40, 0);    // e_shoff: UPX drops the section header table
+    putU16(e, 54, 56);
+    putU16(e, 56, 1);    // one PT_LOAD covering the whole packed image
+
+    putU32(e, 64, 1);           // PT_LOAD
+    putU32(e, 68, 5);           // R-X
+    putU64(e, 72, 0);           // p_offset
+    putU64(e, 80, 0x400000ULL); // p_vaddr
+    putU64(e, 96, kSize);       // p_filesz
+    putU64(e, 104, kSize);      // p_memsz
+
+    // l_info: UPX writes its magic immediately after the headers it keeps.
+    std::memcpy(e.data() + 0x78, "UPX!", 4);
+    const char *info = "$Info: This file is packed with the UPX executable packer http://upx.sf.net $";
+    std::memcpy(e.data() + 0x100, info, std::strlen(info));
+    const char *id = "$Id: UPX 4.24 Copyright (C) 1996-2024 the UPX Team. All Rights Reserved. $";
+    std::memcpy(e.data() + 0x160, id, std::strlen(id));
+
+    // Compressed payload: high entropy, as a packed image has.
+    uint32_t state = 0x1234567u;
+    for (int i = 0x200; i < kSize - 32; ++i) {
+        state = state * 1103515245u + 12345u;
+        e[i] = static_cast<char>((state >> 16) & 0xff);
+    }
+    // PackHeader: magic, struct version, format, method, level.
+    std::memcpy(e.data() + kSize - 32, "UPX!", 4);
+    e[kSize - 28] = 0x0e;
+    e[kSize - 27] = 0x16;
+    e[kSize - 26] = 0x0e;
+    e[kSize - 25] = 0x09;
+    return e;
+}
+
+// PyInstaller bundle: a C bootloader with the CArchive appended, which ends the
+// file with the MEI cookie. No PyInstaller is installed here either. With
+// withCookie = false only the pyi- runtime option strings remain, which is the
+// weak branch of the detector.
+inline QByteArray buildPyInstallerElf64(bool withCookie = true) {
+    Elf64Builder b;
+    QByteArray rodata;
+    rodata.append("pyi-runtime-tmpdir\0pyi-bootloader-ignore-signals\0", 49);
+    rodata.append(QByteArray(512 - 49, 'x'));
+    const int roOff = b.addPayload(rodata);
+    b.sections.append({b.addName(".rodata"), 1, 2,
+                       static_cast<uint64_t>(roOff), static_cast<uint64_t>(rodata.size()), 0, 0});
+
+    QByteArray e = b.build();
+    e.append(QByteArray(1024, '\x7f')); // the archive body
+    if (withCookie) {
+        QByteArray cookie("MEI\x0c\x0b\x0a\x0b\x0e", 8);
+        cookie.append(QByteArray(16, '\0')); // lengths and the pylib name
+        e.append(cookie);
+    }
+    return e;
+}
+
+// ELF64 with many sections all named .rodata, each claiming a distinct slice of
+// the payload, and the Rust markers planted in either the first or the last of
+// them. The signature scan is budgeted across the whole file, so a marker past
+// the budget has to go unfound: that is the difference the test asserts on.
+inline QByteArray buildRodataSignatureBombElf64(int sectionBytes = 256 * 1024,
+                                                int nsec = 12,
+                                                bool markerInFirst = false) {
+    Elf64Builder b;
+    const uint32_t name = b.addName(".rodata");
+    QByteArray blob(sectionBytes * nsec, 'q');
+    const int target = markerInFirst ? 0 : nsec - 1;
+    const char *marker = "library/std/src/panicking.rs" "\0" ".cargo/registry/src/x.rs";
+    std::memcpy(blob.data() + target * sectionBytes + 64, marker, 54);
+    const int base = b.addPayload(blob);
+    for (int i = 0; i < nsec; ++i) {
+        b.sections.append({name, 1, 2,
+                           static_cast<uint64_t>(base + i * sectionBytes),
+                           static_cast<uint64_t>(sectionBytes), 0, 0});
+    }
+    return b.build();
 }
 
 } // namespace synth

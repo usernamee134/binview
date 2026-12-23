@@ -706,6 +706,7 @@ QVariantMap Backend::summary() const {
     m.insert("isaLevel", m_parsed.isaLevel);
     m.insert("compileTime", m_parsed.compileTime);
     m.insert("imphash", m_parsed.imphash);
+    m.insert("toolchain", m_parsed.toolchain);
     m.insert("stripped", m_parsed.stripped);
     m.insert("overallEntropy", m_parsed.overallEntropy);
     m.insert("neededLibraries", m_parsed.neededLibraries);

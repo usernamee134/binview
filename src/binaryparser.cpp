@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cxxabi.h>
+#include <utility>
 
 namespace {
 
@@ -1576,6 +1577,485 @@ void parseMachOFat(const uint8_t *data, size_t size, const MachOFatHeader &fat, 
                          detail});
 }
 
+// ---------------------------------------------------------------------------
+// Toolchain and packer identification.
+//
+// Cost is the whole design constraint here. binview identifies whatever it is
+// pointed at, including the 165 MiB /usr/lib/libLLVM.so.23.1 and including a
+// file written to be expensive, so not one of the signatures below is looked
+// for with a pass over the input. Each is read either out of what the format
+// parsers have already extracted -- section names, symbol names, the 120-byte
+// .comment section -- or out of a window whose size does not depend on the size
+// of the file. Same discipline as kMaxNameLength and budgetedSectionEntropy
+// above, for the same reason.
+//
+// out.strings is deliberately not used even though it is already extracted. It
+// is truncated by its own budget (22500 ASCII strings), so on a large binary it
+// stops a few hundred KiB in at an offset that depends on how string-dense the
+// file happens to be, which is not a bound anyone can reason about; and walking
+// 30000 QStrings looking for six substrings is not cheaper than one memchr pass
+// over a window of known size. out.symbols and out.sections are reused.
+// ---------------------------------------------------------------------------
+
+// UPX writes its l_info struct just past the ELF header and its PackHeader at
+// the very end of the file, and PyInstaller's CArchive cookie sits in the last
+// 88 bytes, so both ends have to be read. 64 KiB each is far more than any of
+// those needs and is still a constant.
+constexpr uint64_t kSigEdgeWindowBytes = 64ULL * 1024;
+
+// Budget for the read-only data prefix scan, shared by every candidate section
+// in the file: a section header table that declares 4096 sections all named
+// .rodata and all claiming the whole file must not buy 4096 scans.
+constexpr uint64_t kSigDataPrefixBytes = 1024ULL * 1024;
+
+// memchr is the part of a substring search that glibc vectorises, and every
+// needle below starts with a byte that is uncommon in the windows being
+// searched, so the memcmp hardly ever runs. std::search does the same work
+// without the vectorised skip.
+const uint8_t *findBytes(const uint8_t *hay, uint64_t hayLen,
+                         const char *needle, uint64_t needleLen) {
+    if (needleLen == 0 || hayLen < needleLen)
+        return nullptr;
+    const uint8_t *p = hay;
+    uint64_t left = hayLen - needleLen + 1;
+    while (left > 0) {
+        const uint8_t *q = static_cast<const uint8_t *>(
+            std::memchr(p, static_cast<unsigned char>(needle[0]), static_cast<size_t>(left)));
+        if (!q)
+            return nullptr;
+        if (std::memcmp(q, needle, static_cast<size_t>(needleLen)) == 0)
+            return q;
+        left -= static_cast<uint64_t>(q - p) + 1;
+        p = q + 1;
+    }
+    return nullptr;
+}
+
+// N - 1 drops the terminating NUL of the string literal, which is not part of
+// any of these signatures. Every needle used here is NUL-free.
+template <size_t N>
+const uint8_t *findSig(const uint8_t *hay, uint64_t hayLen, const char (&needle)[N]) {
+    return findBytes(hay, hayLen, needle, N - 1);
+}
+
+// Version strings are read out of the file under inspection and end up in a
+// terminal and in the JSON export, so take only the characters a version is
+// made of and stop at the first byte that is not one, rather than trusting
+// whatever was there. ':' and '+' are allowed because Go writes its experiment
+// tags that way ("go1.27.3-X:nodwarf5" on this machine).
+QString versionToken(const uint8_t *p, uint64_t avail, qsizetype maxChars = 40) {
+    QString v;
+    for (uint64_t i = 0; i < avail && v.size() < maxChars; ++i) {
+        const char ch = static_cast<char>(p[i]);
+        const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z')
+                     || (ch >= 'A' && ch <= 'Z')
+                     || ch == '.' || ch == '-' || ch == '_' || ch == '+' || ch == ':';
+        if (!ok)
+            break;
+        v.append(QLatin1Char(ch));
+    }
+    return v;
+}
+
+bool readUvarint(const uint8_t *p, uint64_t avail, uint64_t *value, uint64_t *used) {
+    uint64_t v = 0;
+    int shift = 0;
+    for (uint64_t i = 0; i < avail && i < 10; ++i) {
+        v |= static_cast<uint64_t>(p[i] & 0x7f) << shift;
+        if ((p[i] & 0x80) == 0) {
+            *value = v;
+            *used = i + 1;
+            return true;
+        }
+        shift += 7;
+        if (shift > 63)
+            return false;
+    }
+    return false;
+}
+
+// The .go.buildinfo header is 32 bytes: the 14-byte magic, then ptrSize, then
+// flags, then 16 bytes that the pre-1.18 encoding filled with two pointers into
+// .data. Since Go 1.18 bit 0x2 of flags says the version and the module info
+// follow the header inline instead, each as a uvarint length and then the
+// bytes. /usr/bin/go here reads 08 02, sixteen zero bytes, then 13
+// "go1.27.3-X:nodwarf5". The pointer encoding is not decoded, so a pre-1.18
+// binary is still reported as Go but without a version -- there is no such
+// binary on this machine to test a pointer-chasing decoder against, and an
+// untested decoder is worse than none.
+constexpr uint64_t kGoBuildInfoHeaderSize = 32;
+
+QString goVersionFromBuildinfo(const uint8_t *blob, uint64_t avail) {
+    if (avail < kGoBuildInfoHeaderSize + 2 || (blob[15] & 0x2) == 0)
+        return {};
+    uint64_t len = 0, used = 0;
+    if (!readUvarint(blob + kGoBuildInfoHeaderSize, avail - kGoBuildInfoHeaderSize, &len, &used))
+        return {};
+    if (len < 3 || len > 64 || kGoBuildInfoHeaderSize + used + len > avail)
+        return {};
+    const QString raw = versionToken(blob + kGoBuildInfoHeaderSize + used, len, 48);
+    if (!raw.startsWith(QLatin1String("go")) || raw.size() < 3)
+        return {};
+    return raw.mid(2);
+}
+
+// Legacy rustc mangling is C++ mangling with one extra path component: the
+// symbol ends in "17h", 16 hex digits and "E", where the 17 is that component's
+// own length. __cxa_demangle accepts the whole thing, so by the time binview
+// has a BinarySymbol the hash survives only in rawName -- name has already been
+// rewritten to "core::fmt::Formatter::pad::h0123456789abcdef".
+bool hasLegacyRustHash(const QString &raw) {
+    constexpr qsizetype kTail = 3 + 16 + 1;
+    if (raw.size() < kTail + 3) // "_ZN" at the very least in front of it
+        return false;
+    const QStringView tail = QStringView(raw).right(kTail);
+    if (!tail.startsWith(QLatin1String("17h")) || tail.back().unicode() != u'E')
+        return false;
+    for (qsizetype i = 3; i < 3 + 16; ++i) {
+        const char16_t c = tail.at(i).unicode();
+        if (!((c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f')))
+            return false;
+    }
+    return true;
+}
+
+// The v0 scheme drops the hash for a structured encoding: "_R", then a path
+// that opens with one of these tags and spells every identifier as a decimal
+// length followed by its bytes. Demanding the tag and at least one digit keeps
+// out ordinary symbols that merely begin with _R.
+bool hasRustV0Mangling(const QString &raw) {
+    if (raw.size() < 8 || !raw.startsWith(QLatin1String("_R")))
+        return false;
+    switch (raw.at(2).unicode()) {
+    case u'C': case u'N': case u'M': case u'X': case u'Y': case u'I': case u'B':
+        break;
+    default:
+        return false;
+    }
+    for (qsizetype i = 3; i < raw.size(); ++i) {
+        const char16_t c = raw.at(i).unicode();
+        if (c >= u'0' && c <= u'9')
+            return true;
+    }
+    return false;
+}
+
+void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
+    if (!data || size == 0)
+        return;
+
+    auto windowFor = [&](uint64_t off, uint64_t len) -> uint64_t {
+        // A crafted header can put a section anywhere; clamp to the mapping.
+        if (off >= size)
+            return 0;
+        return std::min<uint64_t>(len, size - off);
+    };
+
+    // --- Signals that cost nothing: names the parsers have already read ---
+    bool goBuildinfoSection = false, goPclntab = false, goBuildIdSection = false;
+    bool upxSection = false, rustcMetadataSection = false;
+    uint64_t goBlobOff = 0, goBlobLen = 0;
+    uint64_t commentOff = 0, commentLen = 0;
+    QVector<std::pair<uint64_t, uint64_t>> dataWindows;
+
+    for (const auto &sec : out.sections) {
+        if (sec.name == ".go.buildinfo") {
+            goBuildinfoSection = true;
+            goBlobOff = sec.fileOffset;
+            goBlobLen = sec.fileSize;
+        } else if (sec.name == ".gopclntab" || sec.name == ".go.func" || sec.name == ".go.type") {
+            goPclntab = true;
+        } else if (sec.name == ".note.go.buildid") {
+            goBuildIdSection = true;
+        } else if (sec.name == "UPX0" || sec.name == "UPX1" || sec.name == "UPX2") {
+            upxSection = true;
+        } else if (sec.name == ".rustc" || sec.name == ".rmeta") {
+            rustcMetadataSection = true;
+        } else if (sec.name == ".comment" && commentLen == 0) {
+            commentOff = sec.fileOffset;
+            commentLen = std::min<uint64_t>(sec.fileSize, 4096);
+        }
+
+        // Candidates for the read-only data prefix scan below. BOLT renames
+        // .rodata to .bolt.org.rodata (/usr/bin/mise), hence the substring
+        // match rather than an exact one; .rdata is PE and __const/__cstring
+        // are Mach-O.
+        if (!sec.executable && sec.fileSize > 0
+            && (sec.name.contains(QLatin1String("rodata"))
+                || sec.name == QLatin1String(".rdata")
+                || sec.name == QLatin1String("__const")
+                || sec.name == QLatin1String("__cstring"))) {
+            dataWindows.append({sec.fileOffset, sec.fileSize});
+        }
+    }
+
+    bool goRuntimeSymbol = false, rustMangled = false, rustRuntimeSymbol = false;
+    for (const auto &sym : out.symbols) {
+        if (!goRuntimeSymbol
+            && (sym.rawName == QLatin1String("runtime.main")
+                || sym.rawName == QLatin1String("runtime.goexit")
+                || sym.rawName == QLatin1String("go:buildid"))) {
+            goRuntimeSymbol = true;
+        }
+        if (!rustRuntimeSymbol
+            && (sym.rawName == QLatin1String("rust_begin_unwind")
+                || sym.rawName == QLatin1String("rust_eh_personality")
+                || sym.rawName == QLatin1String("__rust_alloc")
+                || sym.rawName == QLatin1String("__rust_probestack"))) {
+            rustRuntimeSymbol = true;
+        }
+        if (!rustMangled && (hasLegacyRustHash(sym.rawName) || hasRustV0Mangling(sym.rawName)))
+            rustMangled = true;
+    }
+
+    // --- .comment: one NUL-terminated banner per producer the linker saw ---
+    //
+    // 120 bytes in a typical Arch binary and present in 351 of the first 400
+    // files in /usr/bin, which makes it the cheapest and the most specific
+    // signal of the lot. What it cannot say is which producer compiled the bulk
+    // of the program, only which ones contributed an object: /usr/bin/node
+    // carries GCC, clang and "rustc version 1.99.0" banners at once. So a rustc
+    // banner alone does not make a program Rust.
+    QString gccVersion, clangVersion, rustcVersion;
+    const uint64_t commentWindow = windowFor(commentOff, commentLen);
+    if (commentWindow >= 8) {
+        const uint8_t *c = data + commentOff;
+        if (const uint8_t *hit = findSig(c, commentWindow, "rustc version "))
+            rustcVersion = versionToken(hit + 14, commentWindow - static_cast<uint64_t>(hit + 14 - c));
+        if (const uint8_t *hit = findSig(c, commentWindow, "clang version "))
+            clangVersion = versionToken(hit + 14, commentWindow - static_cast<uint64_t>(hit + 14 - c));
+        if (const uint8_t *hit = findSig(c, commentWindow, "GCC: (")) {
+            // "GCC: (GNU) 16.2.1 20260810", but also "GCC: (Ubuntu 5.4.0-...)
+            // 5.4.0 20160609" on /usr/bin/mise, so the version is the token
+            // after the closing parenthesis, not after a fixed prefix.
+            const uint64_t rest = commentWindow - static_cast<uint64_t>(hit - c);
+            if (const uint8_t *close = static_cast<const uint8_t *>(
+                    std::memchr(hit, ')', static_cast<size_t>(rest)))) {
+                const uint8_t *v = close + 1;
+                while (v < c + commentWindow && *v == ' ')
+                    ++v;
+                gccVersion = versionToken(v, commentWindow - static_cast<uint64_t>(v - c));
+            }
+        }
+    }
+
+    // --- Edge windows: UPX at both ends, PyInstaller's cookie at the tail ---
+    const uint64_t headLen = std::min<uint64_t>(size, kSigEdgeWindowBytes);
+    const uint64_t tailLen = std::min<uint64_t>(size, kSigEdgeWindowBytes);
+    const uint8_t *head = data;
+    const uint8_t *tail = data + (size - tailLen);
+
+    const bool upxHead = findSig(head, headLen, "UPX!") != nullptr;
+    const bool upxTail = findSig(tail, tailLen, "UPX!") != nullptr;
+    QString upxVersion;
+    // UPX stamps "$Id: UPX 4.24 Copyright ..." into the stub it prepends. The
+    // banner is not load-bearing for the verdict, only for the version.
+    for (const auto &w : {std::pair<const uint8_t *, uint64_t>{head, headLen},
+                          std::pair<const uint8_t *, uint64_t>{tail, tailLen}}) {
+        if (const uint8_t *hit = findSig(w.first, w.second, "$Id: UPX ")) {
+            upxVersion = versionToken(hit + 9, w.second - static_cast<uint64_t>(hit + 9 - w.first), 16);
+            if (!upxVersion.isEmpty())
+                break;
+        }
+    }
+    const bool upxBanner = !upxVersion.isEmpty()
+                        || findSig(head, headLen, "packed with the UPX") != nullptr;
+
+    // PyInstaller appends a CArchive and ends the file with its cookie. "MEI"
+    // plus those five bytes is the archive magic; the five are a version marker
+    // that has not changed since PyInstaller 2.
+    const bool pyiCookie = findSig(tail, tailLen, "MEI\x0c\x0b\x0a\x0b\x0e") != nullptr;
+
+    // A Go binary small enough for the magic to fall inside an edge window is
+    // worth catching even with its section headers gone. The .go.buildinfo
+    // section is the normal route, below.
+    const uint8_t *goEdgeMagic = findSig(head, headLen, "\xff" " Go buildinf:");
+    if (!goEdgeMagic)
+        goEdgeMagic = findSig(tail, tailLen, "\xff" " Go buildinf:");
+
+    // --- Read-only data prefix: Rust's only signal in a stripped binary ---
+    //
+    // A stripped Rust binary has no section and no symbol of its own left; what
+    // it does have is the panic machinery in core and std, which records the
+    // source path of every panic site. Those records are not spread evenly:
+    // in a program whose own code is Rust they land in the first few hundred
+    // KiB of read-only data (measured on this machine: 0.02 MiB into .rodata
+    // for eza, 0.04 for fd, 0.05 for bat, 0.11 for rustc, 0.55 for deno),
+    // because the std objects are linked ahead of the bulk of the program's
+    // own data. A 1 MiB prefix is therefore enough, and it is a prefix on
+    // purpose: /usr/bin/node links a Rust component whose std strings sit 19
+    // MiB into .rodata, and calling node a Rust program would be wrong.
+    //
+    // The scan is skipped outright when .comment names producers and rustc is
+    // not among them. .comment is the merge of every input object's banner, so
+    // if it exists and does not mention rustc then no rustc-produced object was
+    // linked in and there is nothing here to find. That is what keeps libLLVM
+    // (GCC only) from paying for this at all.
+    bool rustStdPath = false, rustCargoPath = false, rustBacktrace = false;
+    QString rustcCommitPath;
+    bool pyiStrings = false;
+    const bool commentRulesOutRust = !gccVersion.isEmpty() || !clangVersion.isEmpty();
+    const bool mayBeRust = !rustcVersion.isEmpty() || rustMangled || rustRuntimeSymbol
+                        || rustcMetadataSection || !commentRulesOutRust;
+    const bool packerOrGoSettled = upxSection || (upxHead && (upxTail || upxBanner))
+                                || pyiCookie || goBuildinfoSection || goEdgeMagic;
+    if (!packerOrGoSettled && mayBeRust) {
+        uint64_t budget = kSigDataPrefixBytes;
+        for (const auto &w : dataWindows) {
+            if (budget == 0)
+                break;
+            const uint64_t len = std::min<uint64_t>(windowFor(w.first, w.second), budget);
+            if (len < 16)
+                continue;
+            budget -= len;
+            const uint8_t *p = data + w.first;
+            if (!rustStdPath)
+                rustStdPath = findSig(p, len, "library/std/src/") != nullptr;
+            if (!rustCargoPath)
+                rustCargoPath = findSig(p, len, ".cargo/registry/") != nullptr;
+            if (!rustBacktrace)
+                rustBacktrace = findSig(p, len, "RUST_BACKTRACE") != nullptr;
+            if (rustcCommitPath.isEmpty()) {
+                if (const uint8_t *hit = findSig(p, len, "/rustc/")) {
+                    // Only a 40-hex commit counts; "/rustc/" on its own is a
+                    // directory name anyone could have.
+                    const uint64_t avail = len - static_cast<uint64_t>(hit + 7 - p);
+                    if (avail >= 40) {
+                        bool allHex = true;
+                        for (int i = 0; i < 40 && allHex; ++i) {
+                            const uint8_t ch = hit[7 + i];
+                            allHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+                        }
+                        if (allHex)
+                            rustcCommitPath = QString::fromLatin1(
+                                reinterpret_cast<const char *>(hit + 7), 40);
+                    }
+                }
+            }
+            if (!pyiStrings)
+                pyiStrings = findSig(p, len, "pyi-runtime-tmpdir") != nullptr;
+        }
+    }
+
+    // --- Verdict ---
+    //
+    // Order matters. A packer rewrites the program it wraps, so what UPX was
+    // pointed at cannot be read out of the packed file and "UPX-packed" is the
+    // only honest answer. Language runtimes come next because they are specific
+    // to one toolchain, and the .comment banners last because they only say
+    // which producers contributed an object.
+    QStringList evidence;
+    const bool upxConfident = upxSection || (upxHead && (upxTail || upxBanner));
+    if (upxSection)
+        evidence << QStringLiteral("UPX0/UPX1 section names");
+    if (upxHead)
+        evidence << QStringLiteral("UPX! magic in the first 64 KiB");
+    if (upxTail)
+        evidence << QStringLiteral("UPX! magic in the last 64 KiB");
+    if (upxBanner)
+        evidence << QStringLiteral("UPX stub banner");
+
+    if (upxConfident || upxHead || upxTail) {
+        out.toolchain = upxVersion.isEmpty() ? QStringLiteral("UPX-packed")
+                                            : QStringLiteral("UPX-packed (UPX %1)").arg(upxVersion);
+        if (!upxConfident)
+            out.toolchain += QStringLiteral(" (likely)");
+        out.findings.append({
+            upxConfident ? "warn" : "info",
+            upxConfident ? QStringLiteral("Packed with UPX") : QStringLiteral("Possibly packed with UPX"),
+            QStringLiteral("The real code is compressed and only unpacks at run time, so sections, "
+                           "symbols, imports and strings below describe the stub, not the program. "
+                           "Evidence: %1.").arg(evidence.join(QStringLiteral(", ")))
+        });
+        return;
+    }
+
+    if (pyiCookie || pyiStrings) {
+        out.toolchain = pyiCookie ? QStringLiteral("PyInstaller (Python)")
+                                  : QStringLiteral("PyInstaller (likely)");
+        out.findings.append({
+            "info",
+            QStringLiteral("PyInstaller self-extracting bundle"),
+            pyiCookie ? QStringLiteral("The file ends in a PyInstaller CArchive (MEI cookie): a Python "
+                                       "interpreter and the program's modules are appended to a C "
+                                       "bootloader, so the code below is the bootloader's.")
+                      : QStringLiteral("pyi- runtime option strings are present but the CArchive cookie "
+                                       "is not, so this is a guess.")
+        });
+        return;
+    }
+
+    if (goBuildinfoSection || goEdgeMagic) {
+        QString version;
+        const uint64_t blobLen = windowFor(goBlobOff, std::min<uint64_t>(goBlobLen, 512));
+        if (goBuildinfoSection && blobLen >= kGoBuildInfoHeaderSize + 2
+            && findBytes(data + goBlobOff, blobLen, "\xff" " Go buildinf:", 14) == data + goBlobOff) {
+            version = goVersionFromBuildinfo(data + goBlobOff, blobLen);
+        }
+        if (version.isEmpty() && goEdgeMagic) {
+            const uint64_t avail = static_cast<uint64_t>(data + size - goEdgeMagic);
+            version = goVersionFromBuildinfo(goEdgeMagic, std::min<uint64_t>(avail, 512));
+        }
+        out.toolchain = version.isEmpty() ? QStringLiteral("Go") : QStringLiteral("Go %1").arg(version);
+        return;
+    }
+    if (goPclntab || goBuildIdSection || goRuntimeSymbol) {
+        out.toolchain = QStringLiteral("Go (likely)");
+        return;
+    }
+
+    // Rust. Mangled names, runtime symbols and a "rustc version" banner all
+    // prove the same thing: rustc-produced objects are in the image. None of
+    // them proves the program's own code is Rust. /usr/bin/node exports 3293 v0
+    // symbols from miniz_oxide, std and ICU4X and carries a rustc banner next
+    // to 11104 Itanium-mangled C++ ones, and it is a C++ program. So when
+    // .comment also names a C or C++ producer, the read-only data prefix has to
+    // corroborate before the file is called Rust; when .comment is silent or
+    // names rustc alone there is nothing to weigh the rustc evidence against
+    // and it stands by itself.
+    //
+    // This does not separate a Rust program from a C++ program that links Rust
+    // std early: /usr/bin/chromedriver has std's panic paths 27 KiB into
+    // .rodata and is reported here as Rust 1.99.0, which overstates what
+    // Chromium is. Nothing cheap distinguishes the two -- chromedriver's
+    // exported symbols are 61% Rust and it has 25 C++ ones -- and a threshold
+    // fitted to this one sample would not be a rule, so the limitation is left
+    // standing rather than papered over.
+    const int rustStrings = (rustStdPath ? 1 : 0) + (rustCargoPath ? 1 : 0) + (rustBacktrace ? 1 : 0);
+    const bool rustObjects = rustMangled || rustRuntimeSymbol || rustcMetadataSection
+                          || !rustcCommitPath.isEmpty() || !rustcVersion.isEmpty();
+    if (rustObjects && (rustStrings > 0 || !commentRulesOutRust)) {
+        out.toolchain = rustcVersion.isEmpty() ? QStringLiteral("Rust")
+                                               : QStringLiteral("Rust %1").arg(rustcVersion);
+        return;
+    }
+    if (rustStrings >= 2) {
+        // No mangling, no banner, but both the std source paths and the
+        // backtrace hint are there: Rust, stripped, built with remapped paths.
+        out.toolchain = QStringLiteral("Rust (likely)");
+        return;
+    }
+
+    for (const auto &m : out.mitigations) {
+        if (m.name == QLatin1String(".NET / CLR")) {
+            out.toolchain = QStringLiteral(".NET assembly (CLR)");
+            return;
+        }
+    }
+
+    QStringList producers;
+    if (!gccVersion.isEmpty())
+        producers << QStringLiteral("GCC %1").arg(gccVersion);
+    if (!clangVersion.isEmpty())
+        producers << QStringLiteral("Clang %1").arg(clangVersion);
+    if (!rustcVersion.isEmpty())
+        producers << QStringLiteral("rustc %1").arg(rustcVersion);
+    if (producers.size() == 1)
+        out.toolchain = producers.first();
+    else if (producers.size() > 1)
+        out.toolchain = QStringLiteral("Mixed objects: %1").arg(producers.join(QStringLiteral(", ")));
+}
+
 void buildDefensiveTriage(ParsedBinary &out) {
     static const QSet<QString> kPackerNames{"UPX0", "UPX1", "UPX2", ".aspack", ".adata", ".vmp0", ".vmp1", ".themida", ".petite", ".nsp0"};
 
@@ -1888,6 +2368,10 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
             out.endianness = "Unknown";
     }
     out.strings = extractStrings(data, size, out, minStringLength);
+    // Before buildDefensiveTriage, so that "Packed with UPX" is the first thing
+    // in the findings list rather than the last: everything the triage pass has
+    // to say about a packed file is a consequence of it being packed.
+    detectToolchain(data, size, out);
     buildDefensiveTriage(out);
     return out;
 }
