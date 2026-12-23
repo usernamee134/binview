@@ -1,0 +1,332 @@
+#pragma once
+
+// Hand-built binaries of each supported format, shared by the unit tests and
+// by the fuzzer's seed generator (fuzz/make_seeds.cpp).
+//
+// The fuzzer needs these because a corpus scraped from /usr/bin is pure ELF:
+// no mutation will ever stumble onto "MZ" plus a valid e_lfanew plus "PE\0\0",
+// so without a real PE and Mach-O seed those two parsers are never reached.
+
+#include <QByteArray>
+#include <cstdint>
+#include <cstring>
+
+namespace synth {
+
+inline void putU16(QByteArray &buf, int off, uint16_t v) {
+    buf[off] = static_cast<char>(v & 0xff);
+    buf[off + 1] = static_cast<char>((v >> 8) & 0xff);
+}
+
+inline void putU32(QByteArray &buf, int off, uint32_t v) {
+    buf[off] = static_cast<char>(v & 0xff);
+    buf[off + 1] = static_cast<char>((v >> 8) & 0xff);
+    buf[off + 2] = static_cast<char>((v >> 16) & 0xff);
+    buf[off + 3] = static_cast<char>((v >> 24) & 0xff);
+}
+
+inline void putU64(QByteArray &buf, int off, uint64_t v) {
+    putU32(buf, off, static_cast<uint32_t>(v & 0xffffffffULL));
+    putU32(buf, off + 4, static_cast<uint32_t>(v >> 32));
+}
+
+inline void putU32Be(QByteArray &buf, int off, uint32_t v) {
+    buf[off] = static_cast<char>((v >> 24) & 0xff);
+    buf[off + 1] = static_cast<char>((v >> 16) & 0xff);
+    buf[off + 2] = static_cast<char>((v >> 8) & 0xff);
+    buf[off + 3] = static_cast<char>(v & 0xff);
+}
+
+inline void putU64Be(QByteArray &buf, int off, uint64_t v) {
+    putU32Be(buf, off, static_cast<uint32_t>(v >> 32));
+    putU32Be(buf, off + 4, static_cast<uint32_t>(v & 0xffffffffULL));
+}
+
+// Minimal, valid PE32+ executable: 2 sections, one import, one export, and a
+// UTF-16LE string. The unit tests assert on these exact values.
+inline QByteArray buildSyntheticPe64() {
+    QByteArray pe(0x800, '\0');
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    putU32(pe, 0x3c, 0x80); // e_lfanew
+
+    // PE signature + COFF header at 0x80
+    std::memcpy(pe.data() + 0x80, "PE\0\0", 4);
+    putU16(pe, 0x84, 0x8664); // x86-64
+    putU16(pe, 0x86, 2);      // NumberOfSections
+    putU32(pe, 0x88, 1700000000u); // TimeDateStamp (2023-11-14 22:13:20 UTC)
+    putU16(pe, 0x94, 0xf0);   // SizeOfOptionalHeader (240 for PE32+)
+    putU16(pe, 0x96, 0x0022); // Executable | LargeAddressAware
+
+    // Optional Header PE32+ at 0x98
+    const int opt = 0x98;
+    putU16(pe, opt, 0x20b);               // PE32+
+    putU32(pe, opt + 16, 0x1000);         // EntryPoint RVA
+    putU64(pe, opt + 24, 0x140000000ULL); // ImageBase
+    putU16(pe, opt + 68, 3);              // Windows Console
+    putU16(pe, opt + 70, 0x4160);         // HighEntropyVA | DynamicBase | NXCompat | GuardCF
+    putU32(pe, opt + 108, 16);            // NumberOfRvaAndSizes
+
+    // Data Directory 0 (Export) -> RVA 0x2100, size 0x60
+    putU32(pe, opt + 112, 0x2100);
+    putU32(pe, opt + 116, 0x60);
+    // Data Directory 1 (Import) -> RVA 0x2000, size 0x40
+    putU32(pe, opt + 120, 0x2000);
+    putU32(pe, opt + 124, 0x40);
+
+    // Section table at opt + 0xf0 = 0x188
+    const int sec = opt + 0xf0;
+    // Section 0: .text (RVA 0x1000, raw 0x200, size 0x200, RX)
+    std::memcpy(pe.data() + sec, ".text\0\0\0", 8);
+    putU32(pe, sec + 8, 0x200);
+    putU32(pe, sec + 12, 0x1000);
+    putU32(pe, sec + 16, 0x200);
+    putU32(pe, sec + 20, 0x200);
+    putU32(pe, sec + 36, 0x60000020); // MEM_READ | MEM_EXECUTE | CNT_CODE
+
+    // Section 1: .rdata (RVA 0x2000, raw 0x400, size 0x400, R)
+    const int sec1 = sec + 40;
+    std::memcpy(pe.data() + sec1, ".rdata\0\0", 8);
+    putU32(pe, sec1 + 8, 0x400);
+    putU32(pe, sec1 + 12, 0x2000);
+    putU32(pe, sec1 + 16, 0x400);
+    putU32(pe, sec1 + 20, 0x400);
+    putU32(pe, sec1 + 36, 0x40000040); // MEM_READ | CNT_INITIALIZED_DATA
+
+    // Import descriptor at file 0x400 (RVA 0x2000)
+    putU32(pe, 0x400, 0x2040);      // OriginalFirstThunk
+    putU32(pe, 0x400 + 12, 0x2060); // Name RVA ("KERNEL32.dll")
+    putU32(pe, 0x400 + 16, 0x2040); // FirstThunk
+    putU64(pe, 0x440, 0x2080);      // Thunk -> Hint/Name RVA
+    std::memcpy(pe.data() + 0x460, "KERNEL32.dll\0", 13);
+    putU16(pe, 0x480, 0);
+    std::memcpy(pe.data() + 0x482, "ExitProcess\0", 12);
+
+    // Export directory at file 0x500 (RVA 0x2100)
+    putU32(pe, 0x500 + 20, 1);      // NumberOfFunctions
+    putU32(pe, 0x500 + 24, 1);      // NumberOfNames
+    putU32(pe, 0x500 + 28, 0x2130); // AddressOfFunctions
+    putU32(pe, 0x500 + 32, 0x2138); // AddressOfNames
+    putU32(pe, 0x500 + 36, 0x2140); // AddressOfNameOrdinals
+    putU32(pe, 0x530, 0x1010);      // Exported fn RVA
+    putU32(pe, 0x538, 0x2148);      // Exported name RVA
+    putU16(pe, 0x540, 0);           // Ordinal 0
+    std::memcpy(pe.data() + 0x548, "HelloExport\0", 12);
+
+    // UTF-16LE string at 0x600: "WideBanner"
+    const char *wide = "WideBanner";
+    for (int i = 0; wide[i]; ++i) {
+        pe[0x600 + i * 2] = wide[i];
+        pe[0x600 + i * 2 + 1] = '\0';
+    }
+    return pe;
+}
+
+// Minimal PE32 (not PE32+) DLL. The 32-bit optional header puts ImageBase,
+// NumberOfRvaAndSizes and the data directories at different offsets, so the
+// PE32+ seed above never exercises this path. Carries a debug directory with
+// an Extended DLL Characteristics entry (CET), a certificate directory and a
+// CLR header directory, all of which are read only for PE images.
+inline QByteArray buildSyntheticPe32() {
+    QByteArray pe(0x800, '\0');
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    putU32(pe, 0x3c, 0x80);
+
+    std::memcpy(pe.data() + 0x80, "PE\0\0", 4);
+    putU16(pe, 0x84, 0x014c);      // i386
+    putU16(pe, 0x86, 1);           // NumberOfSections
+    putU32(pe, 0x88, 1000000000u); // TimeDateStamp
+    putU16(pe, 0x94, 0xe0);        // SizeOfOptionalHeader (224 for PE32)
+    putU16(pe, 0x96, 0x2102);      // DLL | Executable | 32BitMachine
+
+    const int opt = 0x98;
+    putU16(pe, opt, 0x10b);       // PE32
+    putU32(pe, opt + 16, 0x1000); // EntryPoint RVA
+    putU32(pe, opt + 28, 0x10000000u); // ImageBase (32-bit slot)
+    putU16(pe, opt + 68, 2);      // Windows GUI
+    putU16(pe, opt + 70, 0x0540); // DynamicBase | NXCompat | NoSEH
+    putU32(pe, opt + 92, 16);     // NumberOfRvaAndSizes
+
+    const int dd = opt + 96;
+    putU32(pe, dd + 4 * 8, 0x3000);     // Directory 4 (Certificate)
+    putU32(pe, dd + 4 * 8 + 4, 0x10);
+    putU32(pe, dd + 6 * 8, 0x2000);     // Directory 6 (Debug)
+    putU32(pe, dd + 6 * 8 + 4, 28);
+    putU32(pe, dd + 14 * 8, 0x3100);    // Directory 14 (CLR header)
+    putU32(pe, dd + 14 * 8 + 4, 0x48);
+
+    const int sec = opt + 0xe0;
+    std::memcpy(pe.data() + sec, ".rdata\0\0", 8);
+    putU32(pe, sec + 8, 0x1000);
+    putU32(pe, sec + 12, 0x2000);
+    putU32(pe, sec + 16, 0x400);
+    putU32(pe, sec + 20, 0x400);
+    putU32(pe, sec + 36, 0x40000040);
+
+    // Debug directory entry at file 0x400 (RVA 0x2000)
+    putU32(pe, 0x400 + 12, 20);    // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+    putU32(pe, 0x400 + 16, 4);     // SizeOfData
+    putU32(pe, 0x400 + 24, 0x500); // PointerToRawData (file offset)
+    putU32(pe, 0x500, 0x0001);     // IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT
+
+    return pe;
+}
+
+// Minimal Mach-O 64 executable: one __TEXT segment and LC_MAIN. The unit tests
+// assert on these exact values.
+inline QByteArray buildSyntheticMachO64() {
+    QByteArray m(0x200, '\0');
+    putU32(m, 0, 0xfeedfacfu);  // MH_MAGIC_64 (LE on disk: cf fa ed fe)
+    putU32(m, 4, 0x0100000cu);  // ARM64
+    putU32(m, 12, 2);           // MH_EXECUTE
+    putU32(m, 16, 2);           // ncmds
+    putU32(m, 24, 0x00200000u); // MH_PIE
+
+    // LC_SEGMENT_64 (__TEXT, 72 bytes, no sections)
+    putU32(m, 0x20, 0x19);
+    putU32(m, 0x24, 72);
+    std::memcpy(m.data() + 0x28, "__TEXT", 6);
+    putU64(m, 0x38, 0x100000000ULL);
+    putU64(m, 0x40, 0x4000);
+    putU64(m, 0x48, 0);
+    putU64(m, 0x50, 0x200);
+    putU32(m, 0x5c, 5); // R-X
+
+    // LC_MAIN (24 bytes, entryoff = 0x100)
+    putU32(m, 0x68, 0x80000028u);
+    putU32(m, 0x6c, 24);
+    putU64(m, 0x70, 0x100);
+    return m;
+}
+
+// Mach-O 64 dylib with sections inside the segment and an LC_LOAD_DYLIB.
+// buildSyntheticMachO64 has nsects = 0 and no dylib command, so the section
+// loop and the dylib-name path are unreachable from it. bigEndian produces the
+// fe ed fa cf form, which takes the parser's other byte-order branch.
+inline QByteArray buildSyntheticMachO64Rich(bool bigEndian = false) {
+    QByteArray m(0x400, '\0');
+    auto w32 = [&](int off, uint32_t v) { bigEndian ? putU32Be(m, off, v) : putU32(m, off, v); };
+    auto w64 = [&](int off, uint64_t v) { bigEndian ? putU64Be(m, off, v) : putU64(m, off, v); };
+
+    w32(0, 0xfeedfacfu);
+    w32(4, 0x01000007u); // x86-64
+    w32(12, 6);          // MH_DYLIB
+    w32(16, 3);          // ncmds
+    w32(24, 0x00200080u); // MH_PIE | MH_DYLDLINK
+
+    // LC_SEGMENT_64 with 2 sections: 72 + 2 * 80 = 232 bytes.
+    const int seg = 0x20;
+    w32(seg, 0x19);
+    w32(seg + 4, 232);
+    std::memcpy(m.data() + seg + 8, "__TEXT", 6);
+    w64(seg + 24, 0x100000000ULL); // vmaddr
+    w64(seg + 32, 0x4000);         // vmsize
+    w64(seg + 40, 0);              // fileoff
+    w64(seg + 48, 0x400);          // filesize
+    w32(seg + 60, 5);              // initprot R-X
+    w32(seg + 64, 2);              // nsects
+
+    const int s0 = seg + 72;
+    std::memcpy(m.data() + s0, "__text", 6);
+    std::memcpy(m.data() + s0 + 16, "__TEXT", 6);
+    w64(s0 + 32, 0x100000100ULL);
+    w64(s0 + 40, 0x100);
+    w32(s0 + 48, 0x100);
+
+    const int s1 = s0 + 80;
+    std::memcpy(m.data() + s1, "__cstring", 9);
+    std::memcpy(m.data() + s1 + 16, "__TEXT", 6);
+    w64(s1 + 32, 0x100000200ULL);
+    w64(s1 + 40, 0x80);
+    w32(s1 + 48, 0x200);
+
+    // LC_LOAD_DYLIB: 24-byte head then the path, padded to 56 bytes.
+    const int dyl = seg + 232;
+    w32(dyl, 0x0c);
+    w32(dyl + 4, 56);
+    w32(dyl + 8, 24); // name offset within the command
+    std::memcpy(m.data() + dyl + 24, "/usr/lib/libSystem.B.dylib", 26);
+
+    // LC_MAIN
+    const int main = dyl + 56;
+    w32(main, 0x80000028u);
+    w32(main + 4, 24);
+    w64(main + 8, 0x100);
+
+    std::memcpy(m.data() + 0x200, "mach-o cstring payload", 22);
+    return m;
+}
+
+// Minimal ELF32 executable with PT_INTERP, a section header table, a string
+// table and a .symtab holding __stack_chk_fail. Every real binary on an x86-64
+// system is ELF64, so the whole 32-bit branch is otherwise never taken.
+inline QByteArray buildSyntheticElf32() {
+    QByteArray e(0x400, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 1; // ELFCLASS32
+    e[5] = 1; // ELFDATA2LSB
+    e[6] = 1; // EV_CURRENT
+
+    putU16(e, 16, 2);     // ET_EXEC
+    putU16(e, 18, 3);     // EM_386
+    putU32(e, 24, 0x08048100u); // e_entry
+    putU32(e, 28, 52);    // e_phoff
+    putU32(e, 32, 0x200); // e_shoff
+    putU16(e, 42, 32);    // e_phentsize
+    putU16(e, 44, 2);     // e_phnum
+    putU16(e, 46, 40);    // e_shentsize
+    putU16(e, 48, 4);     // e_shnum
+    putU16(e, 50, 1);     // e_shstrndx
+
+    // PT_LOAD
+    putU32(e, 52, 1);
+    putU32(e, 52 + 4, 0);
+    putU32(e, 52 + 8, 0x08048000u);
+    putU32(e, 52 + 16, 0x400);
+    putU32(e, 52 + 20, 0x400);
+    putU32(e, 52 + 24, 5); // R-X
+    putU32(e, 52 + 28, 0x1000);
+
+    // PT_INTERP
+    putU32(e, 84, 3);
+    putU32(e, 84 + 4, 0x180);
+    putU32(e, 84 + 8, 0x08048180u);
+    putU32(e, 84 + 16, 19);
+    putU32(e, 84 + 20, 19);
+    putU32(e, 84 + 24, 4);
+    std::memcpy(e.data() + 0x180, "/lib/ld-linux.so.2", 18);
+
+    // Section headers at 0x200. Index 0 stays the null entry.
+    const int sh1 = 0x200 + 40; // .shstrtab
+    putU32(e, sh1, 1);
+    putU32(e, sh1 + 4, 3);     // SHT_STRTAB
+    putU32(e, sh1 + 16, 0x300);
+    putU32(e, sh1 + 20, 0x40);
+
+    const int sh2 = 0x200 + 80; // .strtab
+    putU32(e, sh2, 11);
+    putU32(e, sh2 + 4, 3);
+    putU32(e, sh2 + 16, 0x340);
+    putU32(e, sh2 + 20, 0x40);
+
+    const int sh3 = 0x200 + 120; // .symtab
+    putU32(e, sh3, 19);
+    putU32(e, sh3 + 4, 2);     // SHT_SYMTAB
+    putU32(e, sh3 + 16, 0x380);
+    putU32(e, sh3 + 20, 32);   // 2 entries
+    putU32(e, sh3 + 24, 2);    // sh_link -> .strtab
+    putU32(e, sh3 + 36, 16);   // sh_entsize
+
+    std::memcpy(e.data() + 0x300, "\0.shstrtab\0.strtab\0.symtab", 26);
+    std::memcpy(e.data() + 0x340, "\0__stack_chk_fail", 18);
+
+    // Symbol 0 is the reserved null entry; symbol 1 is an undefined function.
+    putU32(e, 0x390, 1);      // st_name
+    e[0x390 + 12] = 0x12;     // GLOBAL | FUNC
+    putU16(e, 0x390 + 14, 0); // SHN_UNDEF -> reported as an import
+
+    return e;
+}
+
+} // namespace synth

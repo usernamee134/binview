@@ -7,108 +7,11 @@
 
 #include "backend.h"
 #include "binaryparser.h"
+#include "synthetic_binaries.h"
 #include "theme.h"
 #include "translator.h"
 
-namespace {
-
-void putU16(QByteArray &buf, int off, uint16_t v) {
-    buf[off] = static_cast<char>(v & 0xff);
-    buf[off + 1] = static_cast<char>((v >> 8) & 0xff);
-}
-
-void putU32(QByteArray &buf, int off, uint32_t v) {
-    buf[off] = static_cast<char>(v & 0xff);
-    buf[off + 1] = static_cast<char>((v >> 8) & 0xff);
-    buf[off + 2] = static_cast<char>((v >> 16) & 0xff);
-    buf[off + 3] = static_cast<char>((v >> 24) & 0xff);
-}
-
-void putU64(QByteArray &buf, int off, uint64_t v) {
-    putU32(buf, off, static_cast<uint32_t>(v & 0xffffffffULL));
-    putU32(buf, off + 4, static_cast<uint32_t>(v >> 32));
-}
-
-// Build a minimal, valid PE32+ executable with 2 sections, an import, an export, and UTF-16LE string.
-QByteArray buildSyntheticPe64() {
-    QByteArray pe(0x800, '\0');
-    pe[0] = 'M';
-    pe[1] = 'Z';
-    putU32(pe, 0x3c, 0x80); // e_lfanew
-
-    // PE signature + COFF header at 0x80
-    std::memcpy(pe.data() + 0x80, "PE\0\0", 4);
-    putU16(pe, 0x84, 0x8664); // x86-64
-    putU16(pe, 0x86, 2);      // NumberOfSections
-    putU32(pe, 0x88, 1700000000u); // TimeDateStamp (2023-11-14 22:13:20 UTC)
-    putU16(pe, 0x94, 0xf0);   // SizeOfOptionalHeader (240 for PE32+)
-    putU16(pe, 0x96, 0x0022); // Executable | LargeAddressAware
-
-    // Optional Header PE32+ at 0x98
-    const int opt = 0x98;
-    putU16(pe, opt, 0x20b);               // PE32+
-    putU32(pe, opt + 16, 0x1000);         // EntryPoint RVA
-    putU64(pe, opt + 24, 0x140000000ULL); // ImageBase
-    putU16(pe, opt + 68, 3);              // Windows Console
-    putU16(pe, opt + 70, 0x4160);         // HighEntropyVA | DynamicBase | NXCompat | GuardCF
-    putU32(pe, opt + 108, 16);            // NumberOfRvaAndSizes
-
-    // Data Directory 0 (Export) -> RVA 0x2100, size 0x60
-    putU32(pe, opt + 112, 0x2100);
-    putU32(pe, opt + 116, 0x60);
-    // Data Directory 1 (Import) -> RVA 0x2000, size 0x40
-    putU32(pe, opt + 120, 0x2000);
-    putU32(pe, opt + 124, 0x40);
-
-    // Section table at opt + 0xf0 = 0x188
-    const int sec = opt + 0xf0;
-    // Section 0: .text (RVA 0x1000, raw 0x200, size 0x200, RX)
-    std::memcpy(pe.data() + sec, ".text\0\0\0", 8);
-    putU32(pe, sec + 8, 0x200);
-    putU32(pe, sec + 12, 0x1000);
-    putU32(pe, sec + 16, 0x200);
-    putU32(pe, sec + 20, 0x200);
-    putU32(pe, sec + 36, 0x60000020); // MEM_READ | MEM_EXECUTE | CNT_CODE
-
-    // Section 1: .rdata (RVA 0x2000, raw 0x400, size 0x400, R)
-    const int sec1 = sec + 40;
-    std::memcpy(pe.data() + sec1, ".rdata\0\0", 8);
-    putU32(pe, sec1 + 8, 0x400);
-    putU32(pe, sec1 + 12, 0x2000);
-    putU32(pe, sec1 + 16, 0x400);
-    putU32(pe, sec1 + 20, 0x400);
-    putU32(pe, sec1 + 36, 0x40000040); // MEM_READ | CNT_INITIALIZED_DATA
-
-    // Import descriptor at file 0x400 (RVA 0x2000)
-    putU32(pe, 0x400, 0x2040);      // OriginalFirstThunk
-    putU32(pe, 0x400 + 12, 0x2060); // Name RVA ("KERNEL32.dll")
-    putU32(pe, 0x400 + 16, 0x2040); // FirstThunk
-    putU64(pe, 0x440, 0x2080);      // Thunk -> Hint/Name RVA
-    std::memcpy(pe.data() + 0x460, "KERNEL32.dll\0", 13);
-    putU16(pe, 0x480, 0);
-    std::memcpy(pe.data() + 0x482, "ExitProcess\0", 12);
-
-    // Export directory at file 0x500 (RVA 0x2100)
-    putU32(pe, 0x500 + 20, 1);      // NumberOfFunctions
-    putU32(pe, 0x500 + 24, 1);      // NumberOfNames
-    putU32(pe, 0x500 + 28, 0x2130); // AddressOfFunctions
-    putU32(pe, 0x500 + 32, 0x2138); // AddressOfNames
-    putU32(pe, 0x500 + 36, 0x2140); // AddressOfNameOrdinals
-    putU32(pe, 0x530, 0x1010);      // Exported fn RVA
-    putU32(pe, 0x538, 0x2148);      // Exported name RVA
-    putU16(pe, 0x540, 0);           // Ordinal 0
-    std::memcpy(pe.data() + 0x548, "HelloExport\0", 12);
-
-    // UTF-16LE string at 0x600: "WideBanner"
-    const char *wide = "WideBanner";
-    for (int i = 0; wide[i]; ++i) {
-        pe[0x600 + i * 2] = wide[i];
-        pe[0x600 + i * 2 + 1] = '\0';
-    }
-    return pe;
-}
-
-} // namespace
+using namespace synth;
 
 class BinviewTests : public QObject {
     Q_OBJECT
@@ -238,29 +141,7 @@ private slots:
     }
 
     void parsesSyntheticMachO64() {
-        QByteArray m(0x200, '\0');
-        // MH_MAGIC_64 (LE: cf fa ed fe)
-        putU32(m, 0, 0xfeedfacfu);
-        putU32(m, 4, 0x0100000cu); // ARM64
-        putU32(m, 12, 2);          // MH_EXECUTE
-        putU32(m, 16, 2);          // ncmds = 2
-        putU32(m, 24, 0x00200000u); // MH_PIE
-
-        // Command 0 at 0x20: LC_SEGMENT_64 (__TEXT, 72 bytes, no sections)
-        putU32(m, 0x20, 0x19);
-        putU32(m, 0x24, 72);
-        std::memcpy(m.data() + 0x28, "__TEXT", 6);
-        putU64(m, 0x38, 0x100000000ULL);
-        putU64(m, 0x40, 0x4000);
-        putU64(m, 0x48, 0);
-        putU64(m, 0x50, 0x200);
-        putU32(m, 0x5c, 5); // R-X
-
-        // Command 1 at 0x68: LC_MAIN (24 bytes, entryoff=0x100)
-        putU32(m, 0x68, 0x80000028u);
-        putU32(m, 0x6c, 24);
-        putU64(m, 0x70, 0x100);
-
+        const QByteArray m = buildSyntheticMachO64();
         const auto parsed = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size(), "hello.macho");
         QVERIFY(parsed.valid);
         QCOMPARE(parsed.format, QString("Mach-O 64"));

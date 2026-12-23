@@ -1,0 +1,99 @@
+# Tokens the three parsers branch on. Without a dictionary the mutator has to
+# hit four-byte magics and tag values by chance, which it essentially never
+# does, so whole branches stay unreachable no matter how long it runs.
+
+# --- container magics ---
+elf_magic="\x7fELF"
+pe_sig="PE\x00\x00"
+mz="MZ"
+macho64_le="\xcf\xfa\xed\xfe"
+macho64_be="\xfe\xed\xfa\xcf"
+macho32_le="\xce\xfa\xed\xfe"
+macho_fat="\xca\xfe\xba\xbe"
+
+# --- ELF identification bytes ---
+elf64_le="\x02\x01\x01\x00"
+elf32_le="\x01\x01\x01\x00"
+elf64_be="\x02\x02\x01\x00"
+
+# --- ELF program header types ---
+pt_interp="\x03\x00\x00\x00"
+pt_note="\x04\x00\x00\x00"
+pt_dynamic="\x02\x00\x00\x00"
+pt_gnu_stack="\x51\xe5\x74\x64"
+pt_gnu_relro="\x52\xe5\x74\x64"
+pt_gnu_property="\x53\xe5\x74\x64"
+
+# --- ELF dynamic tags ---
+dt_textrel="\x16\x00\x00\x00"
+dt_bind_now="\x18\x00\x00\x00"
+dt_rpath="\x0f\x00\x00\x00"
+dt_runpath="\x1d\x00\x00\x00"
+dt_flags="\x1e\x00\x00\x00"
+dt_flags_1="\xfb\xff\xff\x6f"
+
+# --- ELF notes ---
+note_gnu="GNU\x00"
+nt_gnu_abi_tag="\x01\x00\x00\x00"
+nt_gnu_build_id="\x03\x00\x00\x00"
+nt_gnu_property="\x05\x00\x00\x00"
+gnu_property_x86_feature_1="\x02\x00\x00\xc0"
+gnu_property_aarch64_feature_1="\x00\x00\x00\xc0"
+
+# --- ELF special section indices ---
+shn_xindex="\xff\xff"
+shn_abs="\xf1\xff"
+shn_common="\xf2\xff"
+
+# --- ELF section names ---
+sec_text=".text"
+sec_data=".data"
+sec_rodata=".rodata"
+sec_bss=".bss"
+sec_dynsym=".dynsym"
+sec_dynstr=".dynstr"
+sec_symtab=".symtab"
+sec_strtab=".strtab"
+sec_shstrtab=".shstrtab"
+sec_dynamic=".dynamic"
+sec_interp=".interp"
+sec_note_property=".note.gnu.property"
+sec_init_array=".init_array"
+
+# --- ELF symbols the mitigation checks look for ---
+stack_chk_fail="__stack_chk_fail"
+stack_chk_guard="__stack_chk_guard"
+memcpy_chk="__memcpy_chk"
+interp_path="/lib64/ld-linux-x86-64.so.2"
+cxx_mangled="_ZN"
+
+# --- PE ---
+pe32_magic="\x0b\x01"
+pe32plus_magic="\x0b\x02"
+machine_amd64="\x64\x86"
+machine_i386="\x4c\x01"
+machine_arm64="\xaa\xc0"
+pe_sec_rdata=".rdata"
+pe_sec_idata=".idata"
+pe_sec_edata=".edata"
+pe_sec_reloc=".reloc"
+pe_sec_rsrc=".rsrc"
+pe_sec_pdata=".pdata"
+kernel32="KERNEL32.dll"
+dll_ext=".dll"
+ordinal_flag="\x00\x00\x00\x00\x00\x00\x00\x80"
+dbg_type_ex_dllchar="\x14\x00\x00\x00"
+
+# --- Mach-O load commands ---
+lc_segment_64="\x19\x00\x00\x00"
+lc_load_dylib="\x0c\x00\x00\x00"
+lc_main="\x28\x00\x00\x80"
+lc_rpath="\x1c\x00\x00\x80"
+lc_reexport_dylib="\x1f\x00\x00\x80"
+seg_text="__TEXT"
+seg_data="__DATA"
+seg_linkedit="__LINKEDIT"
+sect_text="__text"
+sect_cstring="__cstring"
+cpu_x86_64="\x07\x00\x00\x01"
+cpu_arm64="\x0c\x00\x00\x01"

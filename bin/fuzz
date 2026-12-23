@@ -1,0 +1,115 @@
+#!/bin/sh
+# Build and run the libFuzzer harness over BinaryParser::parseMemory with
+# AddressSanitizer and UndefinedBehaviorSanitizer.
+#
+#   ./bin/fuzz                 build, seed the corpus, fuzz for 60 s
+#   ./bin/fuzz 600             fuzz for 600 s
+#   ./bin/fuzz 0               fuzz until Ctrl-C
+#   ./bin/fuzz build           build only
+#   ./bin/fuzz run <file>...   replay specific inputs (crash reproducers)
+#
+# Findings land in fuzz/crashes/, the evolving corpus in fuzz/corpus/.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+OUT="$ROOT/build/fuzz"
+BIN="$OUT/fuzz_parse"
+CORPUS="$ROOT/fuzz/corpus"
+CRASHES="$ROOT/fuzz/crashes"
+
+QT_INC="$(pkg-config --cflags-only-I Qt6Core 2>/dev/null || echo '-I/usr/include/qt6 -I/usr/include/qt6/QtCore')"
+QT_LIB="$(pkg-config --libs Qt6Core 2>/dev/null || echo '-lQt6Core')"
+
+mkdir -p "$OUT" "$CORPUS" "$CRASHES"
+
+build() {
+    echo "==> building $BIN"
+    # -fno-sanitize-recover makes UBSAN findings hard failures instead of a log
+    # line libFuzzer would walk straight past.
+    clang++ -std=c++17 -g -O1 -fPIC \
+        -fsanitize=fuzzer,address,undefined \
+        -fno-sanitize-recover=undefined \
+        -fno-omit-frame-pointer \
+        -DQT_NO_DEBUG \
+        -I "$ROOT/src" $QT_INC \
+        "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/fuzz_parse.cpp" \
+        $QT_LIB -o "$BIN"
+}
+
+synth_seeds() {
+    # Hand-built PE, Mach-O and ELF32 seeds. A corpus scraped from /usr/bin is
+    # pure ELF64, and no mutation will ever produce "MZ" + a valid e_lfanew +
+    # "PE\0\0", so without these the PE and Mach-O parsers are never reached.
+    echo "==> writing synthetic seeds"
+    clang++ -std=c++17 -O1 -fPIC -DQT_NO_DEBUG \
+        -I "$ROOT/src" -I "$ROOT/tests" $QT_INC \
+        "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/make_seeds.cpp" \
+        $QT_LIB -o "$OUT/make_seeds"
+    "$OUT/make_seeds" "$CORPUS"
+}
+
+seed() {
+    # Small real binaries of each supported format make far better seeds than
+    # random bytes: the fuzzer starts from input that already parses.
+    if [ -n "$(ls -A "$CORPUS" 2>/dev/null)" ]; then
+        synth_seeds
+        return 0
+    fi
+    echo "==> seeding corpus from system binaries"
+    for f in /usr/bin/* /usr/lib/*.so.*; do
+        [ -f "$f" ] || continue
+        sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        # Small seeds only. Dropping everything over 32 KiB cost 23 of 1785
+        # coverage edges and roughly quadrupled exec/s: parseMemory hashes and
+        # scans the whole input, so large seeds buy nothing but wall time.
+        [ "$sz" -gt 0 ] && [ "$sz" -le 32768 ] || continue
+        cp -n "$f" "$CORPUS/$(basename "$f")" 2>/dev/null || true
+    done
+    # Truncated and header-only variants reach the error paths early.
+    head -c 64 /usr/bin/true > "$CORPUS/trunc-elf-64" 2>/dev/null || true
+    head -c 15 /usr/bin/true > "$CORPUS/trunc-elf-15" 2>/dev/null || true
+    printf 'MZ' > "$CORPUS/bare-mz"
+    printf '\317\372\355\376' > "$CORPUS/bare-macho"
+    printf '\312\376\272\276' > "$CORPUS/bare-fat"
+    synth_seeds
+    echo "    $(ls -1 "$CORPUS" | wc -l) seeds"
+}
+
+case "${1:-60}" in
+    build)
+        build
+        ;;
+    minimize)
+        # Fold the corpus down to the smallest set with the same coverage.
+        # Worth doing after a long run, which leaves thousands of units behind.
+        build
+        rm -rf "$OUT/min"
+        mkdir -p "$OUT/min"
+        "$BIN" -merge=1 -max_len=32768 -rss_limit_mb=4096 "$OUT/min" "$CORPUS"
+        rm -rf "$CORPUS"
+        mv "$OUT/min" "$CORPUS"
+        echo "==> corpus minimized to $(ls -1 "$CORPUS" | wc -l) files"
+        ;;
+    run)
+        shift
+        [ "$#" -gt 0 ] || { echo "usage: $0 run <file>..." >&2; exit 2; }
+        build
+        exec "$BIN" "$@"
+        ;;
+    *)
+        build
+        seed
+        echo "==> fuzzing for ${1:-60}s (Ctrl-C to stop)"
+        # rss/malloc limits turn runaway allocations into reportable findings
+        # instead of an OOM-killed shell.
+        exec "$BIN" "$CORPUS" \
+            -dict="$ROOT/fuzz/binfmt.dict" \
+            -artifact_prefix="$CRASHES/" \
+            -max_total_time="${1:-60}" \
+            -max_len=32768 \
+            -rss_limit_mb=2048 \
+            -malloc_limit_mb=1024 \
+            -timeout=25 \
+            -print_final_stats=1
+        ;;
+esac
