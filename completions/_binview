@@ -1,8 +1,7 @@
 #compdef binview
 
 # zsh completion for binview. The option list mirrors the comparisons in
-# runCli() in src/main.cpp; -h/--help and -f are accepted there but absent from
-# the usage text.
+# runCli() in src/main.cpp.
 
 _binview() {
     _arguments -s -S \

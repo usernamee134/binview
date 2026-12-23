@@ -1,7 +1,7 @@
 pkgname=binview
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc='Native ELF and PE binary format inspector, entropy analyzer, and mmap hex viewer'
+pkgdesc='Native ELF, PE and Mach-O binary format inspector, entropy analyzer, and mmap hex viewer'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal')

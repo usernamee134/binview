@@ -589,6 +589,11 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         shdrsThatFit = (size - shdrSize - eShoff) / eShentsize + 1;
     const uint64_t maxSh = std::min<uint64_t>(std::min<uint64_t>(shnum, 4096), shdrsThatFit);
 
+    if (shnum > 4096 && maxSh == 4096) {
+        out.findings.append({"info", QStringLiteral("Section table truncated"),
+                             QStringLiteral("The file declares %1 sections; only the first 4096 are read.").arg(shnum)});
+    }
+
     QVector<RawShdr> rawSections;
     rawSections.reserve(static_cast<qsizetype>(maxSh));
     for (uint64_t i = 0; i < maxSh; ++i) {
@@ -818,7 +823,10 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     // the marker as an index, which is what the old raw-hex
                     // branch did, names a section that cannot exist.
                     sym.section = "UNKNOWN";
-                } else if (secIndex == kShnAbs) {
+                } else if (stShndx == kShnAbs) {
+                    // Tested on st_shndx and not on secIndex: an index that came
+                    // out of SHT_SYMTAB_SHNDX is a plain section number, and
+                    // section 0xfff1 of a huge object is not SHN_ABS.
                     // SHN_ABS is an absolute value no relocation moves and
                     // SHN_COMMON an unplaced tentative definition; readelf
                     // prints them as ABS and COM. Both arrive as reserved
@@ -826,7 +834,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     // "0xfff1" in the section column: libstdc++.so.6 alone has
                     // 56 of them, one per GLIBCXX_* version definition.
                     sym.section = "ABS";
-                } else if (secIndex == kShnCommon) {
+                } else if (stShndx == kShnCommon) {
                     sym.section = "COMMON";
                 } else if (secIndex < static_cast<uint32_t>(out.sections.size())) {
                     sym.section = out.sections[static_cast<qsizetype>(secIndex)].name;
@@ -1603,6 +1611,11 @@ void parseMachOFat(const uint8_t *data, size_t size, const MachOFatHeader &fat, 
 // those needs and is still a constant.
 constexpr uint64_t kSigEdgeWindowBytes = 64ULL * 1024;
 
+// "UPX!" is four printable characters, so unlike the longer signatures it is
+// only trusted right at the edges where UPX puts it: l_info directly behind the
+// headers and the PackHeader in the last bytes of the file.
+constexpr uint64_t kUpxMagicWindowBytes = 4ULL * 1024;
+
 // Budget for the read-only data prefix scan, shared by every candidate section
 // in the file: a section header table that declares 4096 sections all named
 // .rodata and all claiming the whole file must not buy 4096 scans.
@@ -1845,8 +1858,20 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
     const uint8_t *head = data;
     const uint8_t *tail = data + (size - tailLen);
 
-    const bool upxHead = findSig(head, headLen, "UPX!") != nullptr;
-    const bool upxTail = findSig(tail, tailLen, "UPX!") != nullptr;
+    // UPX packs executables, so the magic means nothing in a file that is not
+    // one: a text file that mentions "UPX!" used to be reported as packed. The
+    // tail search starts behind the head hit, because the two windows overlap
+    // in a small file and one occurrence must not count as both.
+    bool upxHead = false, upxTail = false;
+    if (out.format != QLatin1String("Raw")) {
+        const uint64_t window = std::min<uint64_t>(size, kUpxMagicWindowBytes);
+        const uint8_t *headHit = findSig(data, window, "UPX!");
+        upxHead = headHit != nullptr;
+        uint64_t tailStart = size - window;
+        if (headHit)
+            tailStart = std::max<uint64_t>(tailStart, static_cast<uint64_t>(headHit - data) + 4);
+        upxTail = findSig(data + tailStart, size - tailStart, "UPX!") != nullptr;
+    }
     QString upxVersion;
     // UPX stamps "$Id: UPX 4.24 Copyright ..." into the stub it prepends. The
     // banner is not load-bearing for the verdict, only for the version.
@@ -1949,9 +1974,9 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (upxSection)
         evidence << QStringLiteral("UPX0/UPX1 section names");
     if (upxHead)
-        evidence << QStringLiteral("UPX! magic in the first 64 KiB");
+        evidence << QStringLiteral("UPX! magic behind the file headers");
     if (upxTail)
-        evidence << QStringLiteral("UPX! magic in the last 64 KiB");
+        evidence << QStringLiteral("UPX! magic at the end of the file");
     if (upxBanner)
         evidence << QStringLiteral("UPX stub banner");
 
@@ -2059,8 +2084,12 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
 void buildDefensiveTriage(ParsedBinary &out) {
     static const QSet<QString> kPackerNames{"UPX0", "UPX1", "UPX2", ".aspack", ".adata", ".vmp0", ".vmp1", ".themida", ".petite", ".nsp0"};
 
+    // A Mach-O object holds all its sections in one unnamed RWX segment that the
+    // linker later splits up, so W+X there says nothing about the program.
+    const bool machoObject = (out.fileType == QLatin1String("Mach-O Object"));
+
     for (const auto &sec : out.sections) {
-        if (sec.writable && sec.executable) {
+        if (sec.writable && sec.executable && !machoObject) {
             out.findings.append({
                 "warn",
                 QString("Writable + Executable section (%1)").arg(sec.name),

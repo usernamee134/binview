@@ -1,8 +1,7 @@
 # bash completion for binview
 #
 # The option list is kept in step with the comparisons in runCli() in
-# src/main.cpp. Note that -h/--help and -f are accepted there but are not in
-# the usage text, so they would be easy to miss when editing this.
+# src/main.cpp.
 
 _binview() {
     local cur prev opts

@@ -68,12 +68,13 @@ void printUsage(QTextStream &out) {
         << "  --symbols                       Print full demangled imports / exports / symbols (paged)\n"
         << "  --strings                       Print extracted ASCII & UTF-16LE strings (paged)\n"
         << "  --all                           Include full report + symbols + strings (paged)\n"
-        << "  --filter <text>                 Filter symbols or strings by substring (case-insensitive)\n"
+        << "  -f, --filter <text>             Filter symbols or strings by substring (case-insensitive)\n"
         << "  --hex <offset|va> [len]         Dump hex + ASCII slice (default 256 bytes)\n"
         << "  --min <N>                       Minimum string length (default: 4)\n"
         << "  -P, --no-pager, --stdout        Print large output directly to terminal instead of pager\n"
         << "  -p, --pager                     Force pager even for default summary output\n"
         << "  --no-color                      Disable ANSI colors\n"
+        << "  -h, --help                      Print this help and exit\n"
         << "  -V, --version                   Print version and exit\n"
         << "  --                              Treat every remaining argument as a file name\n\n"
         << "Notes:\n"
@@ -400,7 +401,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.2.0");
+    app.setApplicationVersion("0.3.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -606,7 +607,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.2.0");
+    app.setApplicationVersion("0.3.0");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));

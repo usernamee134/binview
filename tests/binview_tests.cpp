@@ -539,8 +539,49 @@ private slots:
         QVERIFY(!p.findings.isEmpty());
         QCOMPARE(p.findings.first().title, QString("Packed with UPX"));
         QCOMPARE(p.findings.first().severity, QString("warn"));
-        QVERIFY(p.findings.first().detail.contains("UPX! magic in the first 64 KiB"));
-        QVERIFY(p.findings.first().detail.contains("UPX! magic in the last 64 KiB"));
+        QVERIFY(p.findings.first().detail.contains("UPX! magic behind the file headers"));
+        QVERIFY(p.findings.first().detail.contains("UPX! magic at the end of the file"));
+    }
+
+    void doesNotCallFilesMentioningUpxPacked() {
+        // Both edge windows cover all of a small file, so one "UPX!" used to be
+        // counted as two and a text note was reported as packed.
+        auto parse = [](const QByteArray &b) {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(b.constData()), b.size(), "f");
+        };
+        QCOMPARE(parse("Notes: UPX! is the magic UPX leaves, UPX! again.\n").toolchain, QString());
+
+        QByteArray elf = synth::buildSyntheticElf32();
+        std::memcpy(elf.data() + 0x3f0, "UPX!", 4);
+        QCOMPARE(parse(elf).toolchain, QString("UPX-packed (likely)"));
+    }
+
+    void extendedIndexIsNotAReservedOne() {
+        // Section 0xfff1 reached through SHT_SYMTAB_SHNDX is a real section
+        // number; only a literal st_shndx of 0xfff1 means SHN_ABS.
+        QByteArray b = synth::buildExtendedNumberingElf64();
+        synth::putU32(b, 0x280 + 4 * 4, 0xfff1); // the table's entry for symbol 4
+        const auto p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(b.constData()), b.size(), "x.so");
+        QString section;
+        for (const auto &s : p.symbols)
+            if (s.rawName == "xindex_sym")
+                section = s.section;
+        QCOMPARE(section, QString("0xfff1"));
+    }
+
+    void machoObjectSectionsAreNotFlaggedAsWritableCode() {
+        QByteArray m = synth::buildSyntheticMachO64Rich(false);
+        synth::putU32(m, 0x20 + 60, 7); // initprot RWX, as clang -c writes it
+        auto flagged = [&] {
+            const auto p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size(), "m");
+            for (const auto &f : p.findings)
+                if (f.title.startsWith("Writable + Executable section"))
+                    return true;
+            return false;
+        };
+        QVERIFY(flagged());            // a dylib with RWX sections is a finding
+        synth::putU32(m, 12, 1);       // MH_OBJECT
+        QVERIFY(!flagged());
     }
 
     void detectsPyInstallerBundle() {

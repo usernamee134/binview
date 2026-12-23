@@ -58,7 +58,8 @@ seed() {
     echo "==> seeding corpus from system binaries"
     for f in /usr/bin/* /usr/lib/*.so.*; do
         [ -f "$f" ] || continue
-        sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        # -L: the size of a symlink is not the size of the file cp would copy.
+        sz=$(stat -Lc %s "$f" 2>/dev/null || echo 0)
         # Small seeds only. Dropping everything over 32 KiB cost 23 of 1785
         # coverage edges and roughly quadrupled exec/s: parseMemory hashes and
         # scans the whole input, so large seeds buy nothing but wall time.

@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-23" "binview 0.2.0" "User Commands"
+.TH BINVIEW 1 "2026-12-23" "binview 0.3.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -53,10 +53,7 @@ Print the full report together with all symbols and all strings.
 .BR \-f ", " \-\-filter " " \fItext\fR
 Restrict symbols or strings to those containing
 .IR text ,
-case\-insensitively. The short form
-.B \-f
-is accepted but is not listed by
-.BR "binview \-\-help" .
+case\-insensitively.
 .TP
 .BI \-\-hex " offset|va " [ len ]
 Dump
@@ -81,8 +78,7 @@ Disable ANSI colour.
 Print the version and exit.
 .TP
 .BR \-h ", " \-\-help
-Print usage and exit. Accepted but not listed by
-.BR "binview \-\-help" .
+Print usage and exit.
 .TP
 .B \-\-gui
 Launch the graphical interface.
@@ -157,11 +153,15 @@ Addresses and offsets are read as hexadecimal without a prefix, so
 means
 .BR 0x100 .
 .PP
-Supported containers are ELF32, ELF64, PE32, PE32+ and 64\-bit Mach\-O.
-Fat/universal Mach\-O and 32\-bit Mach\-O are not parsed and are reported as raw
-data. ELF files using extended section numbering, where
-.B e_shnum
-is zero and the real count lives in section header zero, are not handled.
+Supported containers are ELF32, ELF64, PE32, PE32+ and Mach\-O, both 32\-bit
+and 64\-bit. For a universal Mach\-O the report lists every architecture and
+describes one slice, x86\-64 when there is one. The Mach\-O symbol table is not
+read. At most 4096 sections of an ELF file are shown.
+.PP
+The toolchain line is inferred from signatures. It says
+.B (likely)
+when only weak ones were found, and a C++ program that links Rust code can be
+reported as Rust.
 .PP
 Section entropy is computed from a sample spread across sections larger than
 four mebibytes rather than from every byte, so that a crafted section table
