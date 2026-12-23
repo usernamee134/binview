@@ -7,6 +7,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QStringList>
 #include <QTextStream>
 #include <QUrl>
 #include <algorithm>
@@ -304,10 +305,23 @@ bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrE
 
 void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
                      bool showAllSymbols, bool showAllStrings, const QString &filter) {
-    out << c.bold() << c.yellow() << p.fileName << c.reset()
-        << " — " << c.bold() << p.format << " " << p.architecture << c.reset()
-        << " (" << p.fileType << ")\n";
+    // A failed parse leaves format/architecture/fileType empty, which used to
+    // print as "broken.elf —   ()". Skip the parts that are not known and say
+    // outright what went wrong instead.
+    QStringList headerBits;
+    if (!p.format.isEmpty())
+        headerBits << p.format;
+    if (!p.architecture.isEmpty())
+        headerBits << p.architecture;
+    out << c.bold() << c.yellow() << p.fileName << c.reset();
+    if (!headerBits.isEmpty())
+        out << " — " << c.bold() << headerBits.join(QChar(' ')) << c.reset();
+    if (!p.fileType.isEmpty())
+        out << " (" << p.fileType << ")";
+    out << "\n";
     out << c.dim() << QString(76, QChar('-')) << c.reset() << "\n";
+    if (!p.valid && !p.error.isEmpty())
+        out << "  " << c.red() << "Parse error:  " << c.reset() << p.error << "\n";
     out << "  " << c.dim() << "Path:         " << c.reset() << p.filePath << "\n";
     out << "  " << c.dim() << "Size:         " << c.reset() << formatSize(p.fileSize) << " (" << p.fileSize << " bytes)\n";
     out << "  " << c.dim() << "Endianness:   " << c.reset() << p.endianness << "\n";
@@ -523,7 +537,7 @@ int runCli(int argc, char *argv[]) {
             err << backend.errorMessage() << "\n";
             return 1;
         }
-        err << "Warning: " << backend.errorMessage() << " Continuing with raw file data.\n";
+        err << "Warning: " << backend.errorMessage() << " — continuing with raw file data.\n";
         err.flush();
     }
 

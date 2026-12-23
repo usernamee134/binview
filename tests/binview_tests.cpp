@@ -127,7 +127,11 @@ private slots:
 
     void parsesRealSelfElf64Binary() {
         const QString selfPath = QCoreApplication::applicationFilePath();
-        Backend backend;
+        // A default-constructed Backend writes the recent-file list into the
+        // real ~/.local/share/binview; tests must stay out of $HOME.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Backend backend(nullptr, dir.filePath("recent.json"));
         QVERIFY(backend.openFile(selfPath));
         QVERIFY(backend.loaded());
 
@@ -162,7 +166,7 @@ private slots:
 
         // Verify Intel CET (IBT + SHSTK), Build ID, ABI tag, and PIE Image Base on /usr/bin/ls.
         if (QFile::exists("/usr/bin/ls")) {
-            Backend lsBackend;
+            Backend lsBackend(nullptr, dir.filePath("ls-recent.json"));
             QVERIFY(lsBackend.openFile("/usr/bin/ls"));
             QCOMPARE(lsBackend.parsed().imageBase, static_cast<uint64_t>(0));
             QVERIFY(!lsBackend.parsed().buildId.isEmpty());

@@ -1408,13 +1408,19 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
     out.overallEntropy = shannonEntropy(data, size);
     out.entropyProfile = computeEntropyProfile(data, size, 128);
 
+    // The format is set from the magic up front: a parse that bails out half
+    // way through still has to report what the file claims to be. Each parser
+    // overwrites it with the exact variant (ELF64, PE32+, ...) once it knows.
     if (size >= 4 && std::memcmp(data, "\x7f""ELF", 4) == 0) {
+        out.format = "ELF";
         parseElf(data, size, out);
     } else if (size >= 64 && data[0] == 'M' && data[1] == 'Z') {
+        out.format = "PE";
         parsePe(data, size, out);
     } else if (size >= 4 && ((data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe)
                           || (data[0] == 0xfe && data[1] == 0xed && data[2] == 0xfa && data[3] == 0xcf))) {
         const bool le = (data[0] == 0xcf);
+        out.format = "Mach-O";
         parseMachO64(data, size, le, out);
     } else {
         out.format = "Raw";
@@ -1424,6 +1430,12 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
     }
 
     out.valid = out.error.isEmpty();
+    if (!out.valid) {
+        if (out.architecture.isEmpty())
+            out.architecture = "Unknown";
+        if (out.endianness.isEmpty())
+            out.endianness = "Unknown";
+    }
     out.strings = extractStrings(data, size, out, minStringLength);
     buildDefensiveTriage(out);
     return out;
