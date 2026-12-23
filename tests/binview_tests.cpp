@@ -285,6 +285,45 @@ private slots:
         QVERIFY(!p3.strings.isEmpty());
     }
 
+    void utf16StringsSurviveAsciiFlood() {
+        // Regression: both extraction passes shared one 30000-string quota, so
+        // the ASCII pass used it all up on any real binary and the UTF-16 pass
+        // never ran a single iteration. Wide strings silently vanished.
+        QByteArray buf;
+        buf.reserve(260000);
+        for (int i = 0; i < 40000; ++i) {
+            buf.append("abcd", 4);
+            buf.append('\0');
+        }
+        // A non-printable, non-zero byte keeps the trailing "d\0" of the flood
+        // from being read as the first wide character of the needle.
+        buf.append('\xff');
+        const char *wide = "WideNeedle";
+        for (int i = 0; wide[i]; ++i) {
+            buf.append(wide[i]);
+            buf.append('\0');
+        }
+
+        const ParsedBinary meta;
+        const auto strings = BinaryParser::extractStrings(
+            reinterpret_cast<const uint8_t *>(buf.constData()), buf.size(), meta, 4);
+
+        int ascii = 0, utf16 = 0;
+        bool foundNeedle = false;
+        for (const auto &s : strings) {
+            if (s.encoding == "ASCII") {
+                ++ascii;
+            } else if (s.encoding == "UTF-16LE") {
+                ++utf16;
+                if (s.value == "WideNeedle")
+                    foundNeedle = true;
+            }
+        }
+        QVERIFY(ascii > 1000);
+        QVERIFY(utf16 > 0);
+        QVERIFY(foundNeedle);
+    }
+
     void themeAndTranslatorWork() {
         QTemporaryDir dir;
         Theme fallback(dir.path());

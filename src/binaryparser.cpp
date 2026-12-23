@@ -1322,8 +1322,15 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
 
     auto isPrintable = [](uint8_t b) { return (b >= 0x20 && b <= 0x7e) || b == '\t'; };
 
+    // Budget the two passes separately. With a single shared quota the ASCII
+    // pass used it all up on any real-world binary, so the UTF-16 pass below
+    // never ran a single iteration and wide strings silently never appeared.
+    const int utf16Reserve = std::max(1, maxStrings / 4);
+    const int asciiBudget = std::max(1, maxStrings - utf16Reserve);
+
     size_t i = 0;
-    while (i < size && result.size() < maxStrings) {
+    int asciiCount = 0;
+    while (i < size && asciiCount < asciiBudget) {
         if (!isPrintable(data[i])) {
             ++i;
             continue;
@@ -1340,6 +1347,7 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
             s.encoding = "ASCII";
             s.value = QString::fromLatin1(reinterpret_cast<const char *>(data + start), static_cast<qsizetype>(len));
             result.append(s);
+            ++asciiCount;
         }
     }
 

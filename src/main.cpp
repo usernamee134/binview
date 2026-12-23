@@ -10,8 +10,10 @@
 #include <QTextStream>
 #include <QUrl>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -70,10 +72,42 @@ void printUsage(QTextStream &out) {
         << "  --min <N>                       Minimum string length (default: 4)\n"
         << "  -P, --no-pager, --stdout        Print large output directly to terminal instead of pager\n"
         << "  -p, --pager                     Force pager even for default summary output\n"
-        << "  --no-color                      Disable ANSI colors\n";
+        << "  --no-color                      Disable ANSI colors\n"
+        << "  -V, --version                   Print version and exit\n"
+        << "  --                              Treat every remaining argument as a file name\n\n"
+        << "Notes:\n"
+        << "  Addresses and offsets are read as hex by default; 100 means 0x100.\n"
+        << "  $PAGER overrides the default pager (less -R). PAGER= disables paging.\n"
+        << "  $NO_COLOR disables ANSI colors.\n"
+        << "  Exit codes: 0 ok, 1 file could not be read, 2 bad command line.\n";
 }
 
+// Returns true when the pager took the output (including when the user quit it
+// early), false only when no pager ran, so the caller can fall back to stdout.
 bool writeThroughPager(const QByteArray &data) {
+    // $PAGER wins over the built-in default; PAGER= (set but empty) disables paging,
+    // matching the convention git and man use.
+    QString spec = QStringLiteral("less -R");
+    if (qEnvironmentVariableIsSet("BINVIEW_PAGER"))
+        spec = qEnvironmentVariable("BINVIEW_PAGER");
+    else if (qEnvironmentVariableIsSet("PAGER"))
+        spec = qEnvironmentVariable("PAGER");
+
+    const QStringList parts = spec.split(' ', Qt::SkipEmptyParts);
+    if (parts.isEmpty())
+        return false;
+
+    // Build argv before forking: nothing is allocated between fork and exec.
+    std::vector<QByteArray> argvBytes;
+    argvBytes.reserve(parts.size());
+    for (const QString &part : parts)
+        argvBytes.push_back(part.toLocal8Bit());
+    std::vector<char *> argv;
+    argv.reserve(argvBytes.size() + 1);
+    for (QByteArray &b : argvBytes)
+        argv.push_back(b.data());
+    argv.push_back(nullptr);
+
     int pipefd[2];
     if (pipe(pipefd) != 0)
         return false;
@@ -90,7 +124,9 @@ bool writeThroughPager(const QByteArray &data) {
         if (dup2(pipefd[0], STDIN_FILENO) < 0)
             _exit(127);
         close(pipefd[0]);
-        execlp("less", "less", "-R", static_cast<char *>(nullptr));
+        std::signal(SIGPIPE, SIG_DFL);
+        std::signal(SIGINT, SIG_DFL);
+        execvp(argv[0], argv.data());
         _exit(127);
     }
 
@@ -100,7 +136,12 @@ bool writeThroughPager(const QByteArray &data) {
     qsizetype remaining = data.size();
     while (remaining > 0) {
         const ssize_t written = write(pipefd[1], ptr, static_cast<size_t>(remaining));
-        if (written <= 0)
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;   // a stray signal must not truncate the output
+            break;          // EPIPE: the pager quit early, which is fine
+        }
+        if (written == 0)
             break;
         ptr += written;
         remaining -= written;
@@ -110,6 +151,11 @@ bool writeThroughPager(const QByteArray &data) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     std::signal(SIGPIPE, prevSigPipe);
+
+    // A pager killed by a signal (Ctrl-C) still showed the output; reprinting
+    // the whole buffer to the terminal afterwards is far worse than nothing.
+    if (WIFSIGNALED(status))
+        return true;
     return WIFEXITED(status) && WEXITSTATUS(status) != 127;
 }
 
@@ -215,16 +261,22 @@ bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrE
         return false;
     }
 
-    uint64_t off = val;
-    if (!backend.parsed().vaToOffset(val, &off)) {
+    // vaToOffset happily reports an offset past EOF when a section header lies
+    // about its file offset, so the result has to be range-checked too.
+    uint64_t off = 0;
+    if (!backend.parsed().vaToOffset(val, &off) || off >= size) {
         if (val >= size) {
-            if (errOut) *errOut = QString("Address 0x%1 is out of range.").arg(val, 0, 16);
+            if (errOut) {
+                *errOut = QString("Address 0x%1 is out of range (file is 0x%2 bytes).")
+                              .arg(val, 0, 16).arg(size, 0, 16);
+            }
             return false;
         }
         off = val;
     }
 
-    const uint64_t end = std::min<uint64_t>(size, off + std::max<uint64_t>(1, length));
+    // off < size holds here, so neither the add nor the later end - off wraps.
+    const uint64_t end = off + std::min<uint64_t>(std::max<uint64_t>(1, length), size - off);
     const QString sec = backend.parsed().sectionForOffset(off);
     out << c.yellow() << "Hex Dump" << c.reset()
         << " offset=" << c.cyan() << "0x" << QString::number(off, 16) << c.reset()
@@ -338,24 +390,15 @@ int runCli(int argc, char *argv[]) {
     QTextStream out(stdout);
     QTextStream err(stderr);
 
-    if (args.size() <= 1 || args.contains("--help") || args.contains("-h") || args.value(1) == "help") {
+    if (args.size() <= 1 || args.value(1) == "help") {
         printUsage(out);
         return 0;
     }
 
-    const bool jsonFlag = args.contains("--json");
-    const bool allFlag = args.contains("--all");
-    const bool forcePager = args.contains("--pager") || args.contains("-p");
-    const bool noPager = args.contains("--no-pager") || args.contains("-P") || args.contains("--stdout");
-    const bool noColorFlag = args.contains("--no-color") || !qEnvironmentVariableIsEmpty("NO_COLOR");
-    const bool isTty = isatty(STDOUT_FILENO) == 1;
-    Ansi color;
-    color.enabled = !noColorFlag && !jsonFlag && isTty;
-
-    QString mode = "inspect";
-    bool explicitSections = args.contains("--sections");
-    bool explicitSymbols = args.contains("--symbols");
-    bool explicitStrings = args.contains("--strings");
+    bool jsonFlag = false, allFlag = false;
+    bool forcePager = false, noPager = false, noColorFlag = false;
+    bool explicitSections = false, explicitSymbols = false, explicitStrings = false;
+    bool helpFlag = false, versionFlag = false;
 
     int minLen = 4;
     QString filterText;
@@ -363,17 +406,63 @@ int runCli(int argc, char *argv[]) {
     uint64_t hexLen = 256;
 
     QStringList positional;
+    bool endOfOptions = false;
+
     for (int i = 1; i < args.size(); ++i) {
         const QString &a = args.at(i);
-        if (a == "--min" && i + 1 < args.size()) {
-            minLen = args.at(++i).toInt();
+
+        if (endOfOptions || !a.startsWith('-') || a == "-") {
+            positional.append(a);
             continue;
         }
-        if ((a == "--filter" || a == "-f") && i + 1 < args.size()) {
+        if (a == "--") { endOfOptions = true; continue; }
+
+        if (a == "--help" || a == "-h")       { helpFlag = true; continue; }
+        if (a == "--version" || a == "-V")    { versionFlag = true; continue; }
+        if (a == "--json")                    { jsonFlag = true; continue; }
+        if (a == "--all")                     { allFlag = true; continue; }
+        if (a == "--sections")                { explicitSections = true; continue; }
+        if (a == "--symbols")                 { explicitSymbols = true; continue; }
+        if (a == "--strings")                 { explicitStrings = true; continue; }
+        if (a == "--pager" || a == "-p")      { forcePager = true; continue; }
+        if (a == "--no-color")                { noColorFlag = true; continue; }
+        if (a == "--gui")                     { continue; }  // consumed before runCli
+        if (a == "--no-pager" || a == "-P" || a == "--stdout") { noPager = true; continue; }
+
+        if (a == "--min") {
+            if (i + 1 >= args.size()) {
+                err << "Option --min requires a value (3-32).\n";
+                return 2;
+            }
+            const QString raw = args.at(++i);
+            bool okMin = false;
+            const int parsed = raw.toInt(&okMin, 10);
+            if (!okMin) {
+                err << "Invalid value for --min: \"" << raw << "\" (expected an integer 3-32).\n";
+                return 2;
+            }
+            if (parsed < 3 || parsed > 32) {
+                err << "Value for --min is out of range: " << parsed << " (expected 3-32).\n";
+                return 2;
+            }
+            minLen = parsed;
+            continue;
+        }
+
+        if (a == "--filter" || a == "-f") {
+            if (i + 1 >= args.size()) {
+                err << "Option " << a << " requires a value.\n";
+                return 2;
+            }
             filterText = args.at(++i);
             continue;
         }
-        if (a == "--hex" && i + 1 < args.size()) {
+
+        if (a == "--hex") {
+            if (i + 1 >= args.size()) {
+                err << "Option --hex requires an offset or virtual address.\n";
+                return 2;
+            }
             hexAddr = args.at(++i);
             if (i + 1 < args.size() && !args.at(i + 1).startsWith('-')) {
                 bool okLen = false;
@@ -385,11 +474,28 @@ int runCli(int argc, char *argv[]) {
             }
             continue;
         }
-        if (a.startsWith('-'))
-            continue;
-        positional.append(a);
+
+        err << "Unknown option: " << a << "\n";
+        printUsage(err);
+        return 2;
     }
 
+    if (helpFlag) {
+        printUsage(out);
+        return 0;
+    }
+    if (versionFlag) {
+        out << "binview " << app.applicationVersion() << "\n";
+        return 0;
+    }
+
+    if (!qEnvironmentVariableIsEmpty("NO_COLOR"))
+        noColorFlag = true;
+    const bool isTty = isatty(STDOUT_FILENO) == 1;
+    Ansi color;
+    color.enabled = !noColorFlag && !jsonFlag && isTty;
+
+    QString mode = "inspect";
     QString target;
     if (!positional.isEmpty()) {
         const QString first = positional.first();
@@ -404,14 +510,21 @@ int runCli(int argc, char *argv[]) {
     if (target.isEmpty()) {
         err << "Missing file argument.\n";
         printUsage(err);
-        return 1;
+        return 2;
     }
 
     Backend backend;
     backend.setMinStringLength(minLen);
     if (!backend.openUrl(target)) {
-        err << backend.errorMessage() << "\n";
-        return 1;
+        // A failed parse still leaves the file mapped, and the hex dump, hashes
+        // and entropy of a malformed binary are exactly what you want in that
+        // case. Only give up when there is no readable data at all.
+        if (!backend.rawData() || backend.rawSize() == 0) {
+            err << backend.errorMessage() << "\n";
+            return 1;
+        }
+        err << "Warning: " << backend.errorMessage() << " Continuing with raw file data.\n";
+        err.flush();
     }
 
     const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
@@ -458,8 +571,14 @@ bool shouldLaunchGui(int argc, char *argv[]) {
         if (arg == "--gui" || arg == "open")
             return true;
     }
-    if (argc <= 1)
-        return isatty(STDOUT_FILENO) == 0;
+    if (argc <= 1) {
+        // Only a desktop/launcher start has no terminal on any of the three
+        // standard streams. "binview | cat" or "binview > f" still has a tty on
+        // stdin and stderr and must print usage instead of opening a window.
+        return isatty(STDIN_FILENO) == 0
+            && isatty(STDOUT_FILENO) == 0
+            && isatty(STDERR_FILENO) == 0;
+    }
     return false;
 }
 
