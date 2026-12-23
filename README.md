@@ -29,13 +29,14 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target f
 
 ## CLI & Desktop Behavior
 
-- **From a terminal**: `binview <file>` prints the full inspection report directly to the terminal (with ANSI colors, mitigations, triage, sections, entropy bars, and symbol/string counts). Pass `--symbols`, `--strings`, `--all`, or `--json` for expanded or machine-readable output.
+- **From a terminal**: `binview <file>` prints the compact inspection report directly to the terminal. Long outputs (`--json`, `--sections`, `--symbols`, `--strings`, `--all`) automatically open in `less -R` (alternate screen, leaving your terminal scrollback clean) when attached to a TTY — pass `-P` / `--no-pager` / `--stdout` to print them straight to the terminal instead (and `-p` / `--pager` to page the default summary).
 - **From the desktop launcher / file manager**: `binview.desktop` runs `binview --gui %f` to open the Qt Quick interface (you can also force GUI from a terminal with `binview --gui [file]` or `binview open [file]`).
 
 ```sh
-binview ./chall                        # Full terminal report (default in TTY)
-binview ./chall --all                  # Include full symbols + strings in terminal
-binview ./chall --json                 # Machine-readable JSON report
+binview ./chall                        # Compact report directly in terminal
+binview ./chall --all                  # Full symbols + strings in pager (less -R)
+binview ./chall --json                 # JSON report in pager (pipes raw automatically)
+binview ./chall --json -P              # Force JSON straight to terminal stdout
 binview --gui ./chall                  # Force Qt Quick GUI window from terminal
 ```
 

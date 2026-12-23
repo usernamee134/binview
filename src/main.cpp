@@ -9,6 +9,8 @@
 #include <QQuickStyle>
 #include <QTextStream>
 #include <QUrl>
+#include <csignal>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "backend.h"
@@ -56,13 +58,56 @@ void printUsage(QTextStream &out) {
         << "  binview --gui [file]            Launch the graphical interface (default from desktop)\n"
         << "  binview open [file]             Alias for --gui\n\n"
         << "Terminal options:\n"
-        << "  --json                          Output full structured report as JSON\n"
-        << "  --sections                      Print only sections & segments\n"
-        << "  --symbols                       Include full imports / exports / symbols table\n"
-        << "  --strings                       Include extracted ASCII & UTF-16LE strings\n"
-        << "  --all                           Include full report + symbols + strings\n"
+        << "  --json                          Output full structured report as JSON (paged in TTY)\n"
+        << "  --sections                      Print only sections & segments (paged in TTY)\n"
+        << "  --symbols                       Include full imports / exports / symbols (paged in TTY)\n"
+        << "  --strings                       Include extracted ASCII & UTF-16LE strings (paged in TTY)\n"
+        << "  --all                           Include full report + symbols + strings (paged in TTY)\n"
         << "  --min <N>                       Minimum string length (default: 4)\n"
+        << "  -P, --no-pager, --stdout        Print large output directly to terminal instead of pager\n"
+        << "  -p, --pager                     Force pager even for default summary output\n"
         << "  --no-color                      Disable ANSI colors\n";
+}
+
+bool writeThroughPager(const QByteArray &data) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return false;
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        close(pipefd[1]);
+        if (dup2(pipefd[0], STDIN_FILENO) < 0)
+            _exit(127);
+        close(pipefd[0]);
+        // Use less -R (alternate screen enabled so quitting leaves terminal clean).
+        execlp("less", "less", "-R", static_cast<char *>(nullptr));
+        _exit(127);
+    }
+
+    close(pipefd[0]);
+    const auto prevSigPipe = std::signal(SIGPIPE, SIG_IGN);
+    const char *ptr = data.constData();
+    qsizetype remaining = data.size();
+    while (remaining > 0) {
+        const ssize_t written = write(pipefd[1], ptr, static_cast<size_t>(remaining));
+        if (written <= 0)
+            break;
+        ptr += written;
+        remaining -= written;
+    }
+    close(pipefd[1]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    std::signal(SIGPIPE, prevSigPipe);
+    return WIFEXITED(status) && WEXITSTATUS(status) != 127;
 }
 
 void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) {
@@ -224,9 +269,12 @@ int runCli(int argc, char *argv[]) {
 
     const bool jsonFlag = args.contains("--json");
     const bool allFlag = args.contains("--all");
+    const bool forcePager = args.contains("--pager") || args.contains("-p");
+    const bool noPager = args.contains("--no-pager") || args.contains("-P") || args.contains("--stdout");
     const bool noColorFlag = args.contains("--no-color") || !qEnvironmentVariableIsEmpty("NO_COLOR");
+    const bool isTty = isatty(STDOUT_FILENO) == 1;
     Ansi color;
-    color.enabled = !noColorFlag && !jsonFlag && isatty(STDOUT_FILENO) == 1;
+    color.enabled = !noColorFlag && !jsonFlag && isTty;
 
     QString mode = "inspect";
     bool explicitSections = args.contains("--sections");
@@ -275,26 +323,34 @@ int runCli(int argc, char *argv[]) {
         return 1;
     }
 
+    const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
+                          || mode == "sections" || mode == "symbols" || mode == "strings";
+    const bool usePager = isTty && !noPager && (forcePager || largeOutput);
+
+    QString buffer;
+    QTextStream bufOut(&buffer);
+
     if (jsonFlag) {
-        out << QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented));
-        return 0;
+        bufOut << QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented));
+    } else {
+        const auto &p = backend.parsed();
+        if (mode == "sections" || (explicitSections && !explicitSymbols && !explicitStrings && !allFlag)) {
+            printSectionsTable(bufOut, p, color);
+        } else if (mode == "symbols") {
+            printSymbolsTable(bufOut, p, color, 0);
+        } else if (mode == "strings") {
+            printStringsTable(bufOut, p, color, 0);
+        } else {
+            printFullReport(bufOut, p, color, allFlag || explicitSymbols, allFlag || explicitStrings);
+        }
     }
+    bufOut.flush();
 
-    const auto &p = backend.parsed();
-    if (mode == "sections" || (explicitSections && !explicitSymbols && !explicitStrings && !allFlag)) {
-        printSectionsTable(out, p, color);
-        return 0;
+    if (usePager) {
+        if (writeThroughPager(buffer.toUtf8()))
+            return 0;
     }
-    if (mode == "symbols") {
-        printSymbolsTable(out, p, color, 0);
-        return 0;
-    }
-    if (mode == "strings") {
-        printStringsTable(out, p, color, 0);
-        return 0;
-    }
-
-    printFullReport(out, p, color, allFlag || explicitSymbols, allFlag || explicitStrings);
+    out << buffer;
     return 0;
 }
 
