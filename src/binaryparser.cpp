@@ -233,6 +233,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     bool stackExecutable = false;
     bool hasGnuRelro = false;
     uint64_t dynOffset = 0, dynSize = 0;
+    uint64_t propOffset = 0, propSize = 0;
 
     // Program Headers (Segments)
     const uint16_t maxPh = std::min<uint16_t>(ePhnum, 512);
@@ -288,6 +289,10 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         }
         if (pType == 0x6474e552) // PT_GNU_RELRO
             hasGnuRelro = true;
+        if (pType == 0x6474e553 && pFilesz > 0) { // PT_GNU_PROPERTY
+            propOffset = pOffset;
+            propSize = pFilesz;
+        }
     }
 
     // Section Headers
@@ -374,12 +379,70 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             dynstrOffset = sh.offset;
             dynstrSize = sh.size;
         }
+        if (sec.name == ".note.gnu.property" && propSize == 0 && sec.fileSize > 0) {
+            propOffset = sec.fileOffset;
+            propSize = sec.fileSize;
+        }
         out.sections.append(sec);
     }
 
-    // Parse DT_* dynamic entries (DT_NEEDED, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_RPATH, DT_RUNPATH).
+    // Parse NT_GNU_PROPERTY_TYPE_0 notes for Intel CET (IBT, SHSTK) and ARM64 (BTI, PAC).
+    bool hasIbt = false;
+    bool hasShstk = false;
+    bool hasBti = false;
+    bool hasPac = false;
+    if (propSize >= 16 && r.inRange(propOffset, propSize)) {
+        const uint64_t align = is64 ? 8 : 4;
+        auto alignUp = [](uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); };
+        uint64_t cur = propOffset;
+        const uint64_t end = propOffset + propSize;
+        while (cur + 12 <= end) {
+            uint32_t namesz = 0, descsz = 0, ntype = 0;
+            if (!r.u32(cur, &namesz) || !r.u32(cur + 4, &descsz) || !r.u32(cur + 8, &ntype))
+                break;
+            const uint64_t nameOff = cur + 12;
+            const uint64_t descOff = nameOff + alignUp(namesz, 4);
+            const uint64_t nextNote = descOff + alignUp(descsz, align);
+            if (descOff > end || descsz > end - descOff)
+                break;
+            if (ntype == 5 && namesz == 4 && r.cstring(nameOff, 4) == "GNU") {
+                uint64_t pcur = descOff;
+                const uint64_t pend = descOff + descsz;
+                while (pcur + 8 <= pend) {
+                    uint32_t prType = 0, prDatasz = 0;
+                    if (!r.u32(pcur, &prType) || !r.u32(pcur + 4, &prDatasz))
+                        break;
+                    if (prDatasz > pend - (pcur + 8))
+                        break;
+                    if (prType == 0xc0000002 && prDatasz >= 4) { // GNU_PROPERTY_X86_FEATURE_1_AND
+                        uint32_t bits = 0;
+                        if (r.u32(pcur + 8, &bits)) {
+                            hasIbt = (bits & 0x1u) != 0;
+                            hasShstk = (bits & 0x2u) != 0;
+                        }
+                    } else if (prType == 0xc0000000 && prDatasz >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+                        uint32_t bits = 0;
+                        if (r.u32(pcur + 8, &bits)) {
+                            hasBti = (bits & 0x1u) != 0;
+                            hasPac = (bits & 0x2u) != 0;
+                        }
+                    }
+                    const uint64_t step = alignUp(8 + static_cast<uint64_t>(prDatasz), align);
+                    if (step == 0 || pcur + step <= pcur)
+                        break;
+                    pcur += step;
+                }
+            }
+            if (nextNote <= cur)
+                break;
+            cur = nextNote;
+        }
+    }
+
+    // Parse DT_* dynamic entries (DT_NEEDED, DT_BIND_NOW, DT_TEXTREL, DT_FLAGS, DT_FLAGS_1, DT_RPATH, DT_RUNPATH).
     bool bindNow = false;
     bool df1Pie = false;
+    bool hasTextRel = false;
     QString rpath, runpath;
     if (dynSize > 0 && r.inRange(dynOffset, dynSize)) {
         const uint64_t entrySize = is64 ? 16 : 8;
@@ -405,12 +468,15 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     out.neededLibraries.append(lib);
             } else if (tag == 15 && dynstrSize > 0 && val < dynstrSize) { // DT_RPATH
                 rpath = r.cstring(dynstrOffset + val, dynstrSize - val);
+            } else if (tag == 22) { // DT_TEXTREL
+                hasTextRel = true;
             } else if (tag == 29 && dynstrSize > 0 && val < dynstrSize) { // DT_RUNPATH
                 runpath = r.cstring(dynstrOffset + val, dynstrSize - val);
             } else if (tag == 24) { // DT_BIND_NOW
                 bindNow = true;
             } else if (tag == 30) { // DT_FLAGS
-                if (val & 0x8) bindNow = true; // DF_BIND_NOW
+                if (val & 0x4) hasTextRel = true; // DF_TEXTREL
+                if (val & 0x8) bindNow = true;    // DF_BIND_NOW
             } else if (tag == 0x6ffffffb) { // DT_FLAGS_1
                 if (val & 0x1) bindNow = true; // DF_1_NOW
                 if (val & 0x08000000) df1Pie = true; // DF_1_PIE
@@ -554,6 +620,47 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         hasFortify ? "Fortified *_chk libc wrappers imported."
                    : "No fortified *_chk wrappers detected."
     });
+
+    if (eMachine == 62 || eMachine == 3) {
+        out.mitigations.append({
+            "CET: IBT",
+            hasIbt ? "Enabled" : "Disabled",
+            hasIbt ? "good" : "warn",
+            hasIbt ? "Intel CET Indirect Branch Tracking (GNU_PROPERTY_X86_FEATURE_1_IBT)."
+                   : "Missing IBT property; compile with -fcf-protection=full to harden indirect jumps."
+        });
+        out.mitigations.append({
+            "CET: SHSTK",
+            hasShstk ? "Enabled" : "Disabled",
+            hasShstk ? "good" : "warn",
+            hasShstk ? "Intel CET Shadow Stack (GNU_PROPERTY_X86_FEATURE_1_SHSTK)."
+                     : "Missing Shadow Stack property; compile with -fcf-protection=full."
+        });
+    } else if (eMachine == 183) {
+        out.mitigations.append({
+            "ARM64 BTI",
+            hasBti ? "Enabled" : "Disabled",
+            hasBti ? "good" : "warn",
+            hasBti ? "Branch Target Identification enabled in GNU property note."
+                   : "Missing BTI property; compile with -mbranch-protection=standard."
+        });
+        out.mitigations.append({
+            "ARM64 PAC",
+            hasPac ? "Enabled" : "Disabled",
+            hasPac ? "good" : "warn",
+            hasPac ? "Pointer Authentication enabled in GNU property note."
+                   : "Missing PAC property; compile with -mbranch-protection=standard."
+        });
+    }
+
+    if (hasTextRel) {
+        out.mitigations.append({
+            "TEXTREL",
+            "Present",
+            "bad",
+            "Text relocations require writable code pages at load time (breaks W^X)."
+        });
+    }
 
     if (!rpath.isEmpty() || !runpath.isEmpty()) {
         out.mitigations.append({
@@ -785,6 +892,27 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     uint32_t clrRva = 0, clrSz = 0;
     const bool isDotNet = readDataDir(14, &clrRva, &clrSz);
 
+    // Check Debug Directory (Directory 6) for IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (20) -> CET Shadow Stack compat.
+    bool peCetCompat = false;
+    uint32_t dbgRva = 0, dbgSz = 0;
+    if (readDataDir(6, &dbgRva, &dbgSz)) {
+        uint64_t dbgOff = 0;
+        if (peRvaToOffset(dbgRva, out.sections, imageBase, &dbgOff)) {
+            const uint32_t entries = std::min<uint32_t>(dbgSz / 28, 64);
+            for (uint32_t i = 0; i < entries; ++i) {
+                const uint64_t eOff = dbgOff + static_cast<uint64_t>(i) * 28;
+                uint32_t dbgType = 0, rawSz = 0, rawPtr = 0;
+                if (r.u32(eOff + 12, &dbgType) && r.u32(eOff + 16, &rawSz) && r.u32(eOff + 24, &rawPtr)) {
+                    if (dbgType == 20 && rawSz >= 4) {
+                        uint32_t exChars = 0;
+                        if (r.u32(rawPtr, &exChars) && (exChars & 0x0001u))
+                            peCetCompat = true;
+                    }
+                }
+            }
+        }
+    }
+
     out.mitigations.append({"ASLR", aslr ? "Enabled" : "Disabled", aslr ? "good" : "bad",
                             "IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x0040)."});
     if (is64) {
@@ -795,6 +923,8 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                             "IMAGE_DLLCHARACTERISTICS_NX_COMPAT (0x0100)."});
     out.mitigations.append({"CFG", cfg ? "Enabled" : "Disabled", cfg ? "good" : "info",
                             "Control Flow Guard indirect-call validation (0x4000)."});
+    out.mitigations.append({"CET: SHSTK", peCetCompat ? "Enabled" : "Disabled", peCetCompat ? "good" : "warn",
+                            "PE Extended DLL Characteristics CET_COMPAT shadow stack support."});
     out.mitigations.append({"NoSEH", noSeh ? "Enabled" : "Disabled", noSeh ? "info" : "info",
                             "Image does not use Structured Exception Handling (0x0400)."});
     if (hasCert)
@@ -848,6 +978,23 @@ void buildDefensiveTriage(ParsedBinary &out) {
             QString("High overall file entropy (%1 / 8.0)").arg(out.overallEntropy, 0, 'f', 2),
             "Most of the file appears compressed or encrypted."
         });
+    }
+
+    // Surface missing or weakened hardening mitigations directly in Triage Findings.
+    for (const auto &m : out.mitigations) {
+        if (m.level == "bad") {
+            out.findings.append({
+                "warn",
+                QString("Missing/weak hardening: %1 (%2)").arg(m.name, m.status),
+                m.detail
+            });
+        } else if (m.level == "warn" && (m.name == "RELRO" || m.name == "RPATH" || m.name == "RUNPATH")) {
+            out.findings.append({
+                "warn",
+                QString("Hardening notice: %1 (%2)").arg(m.name, m.status),
+                m.detail
+            });
+        }
     }
 }
 

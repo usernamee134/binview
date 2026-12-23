@@ -158,6 +158,19 @@ private slots:
         QCOMPARE(backend.hexModel()->formatSlice(0, 4, "hex"), QString("7f 45 4c 46"));
         QCOMPARE(backend.hexModel()->formatSlice(0, 4, "python"), QString("b\"\\x7f\\x45\\x4c\\x46\""));
         QVERIFY(backend.hexModel()->formatSlice(0, 4, "c").contains("0x7f, 0x45, 0x4c, 0x46"));
+
+        // Verify Intel CET (IBT + SHSTK) parsing on /usr/bin/ls when present.
+        if (QFile::exists("/usr/bin/ls")) {
+            Backend lsBackend;
+            QVERIFY(lsBackend.openFile("/usr/bin/ls"));
+            bool sawIbt = false, sawShstk = false;
+            for (const auto &m : lsBackend.parsed().mitigations) {
+                if (m.name == "CET: IBT") sawIbt = true;
+                if (m.name == "CET: SHSTK") sawShstk = true;
+            }
+            QVERIFY(sawIbt);
+            QVERIFY(sawShstk);
+        }
     }
 
     void parsesSyntheticPe64WithImportsExportsAndUtf16() {
