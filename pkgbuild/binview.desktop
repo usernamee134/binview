@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Binview
+Name[ru]=Binview
+Name[da]=Binview
+Comment=Native ELF and PE binary format inspector and hex viewer
+Comment[ru]=Нативный инспектор ELF/PE-бинарников, энтропии и hex-вьювер
+Comment[da]=Indbygget ELF- og PE-binærinspektør og hex-viser
+Exec=binview %f
+Icon=binview
+Terminal=false
+Categories=Development;Utility;
+MimeType=application/x-executable;application/x-sharedlib;application/x-pie-executable;application/x-ms-dos-executable;application/octet-stream;
+StartupWMClass=binview

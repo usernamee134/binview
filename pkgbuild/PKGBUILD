@@ -1,0 +1,23 @@
+pkgname=binview
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native ELF and PE binary format inspector, entropy analyzer, and mmap hex viewer'
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal')
+makedepends=('gcc' 'make')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/binview "$pkgdir/usr/bin/binview"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/binview.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/binview.svg"
+  install -Dm644 "$startdir/binview.desktop" "$pkgdir/usr/share/applications/binview.desktop"
+}

@@ -1,0 +1,5 @@
+{
+  "%n sections": { "one": "%n section", "other": "%n sections" },
+  "%n symbols": { "one": "%n symbol", "other": "%n symbols" },
+  "%n strings": { "one": "%n string", "other": "%n strings" }
+}
