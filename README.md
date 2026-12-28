@@ -2,9 +2,9 @@
 
 ![Binview inspecting an ELF64 binary with the default Omarchy theme](docs/screenshot.png)
 
-Native ELF and PE binary format inspector, Shannon entropy analyzer, string extractor, and virtualized `mmap` hex viewer built for Omarchy Linux (C++17 + Qt Quick).
+Native ELF, PE and Mach-O binary format inspector, Shannon entropy analyzer, string extractor, and virtualized `mmap` hex viewer built for Omarchy Linux (C++17 + Qt Quick).
 
-No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target file directly into memory and parses ELF32/ELF64 (little- and big-endian), PE32/PE32+ (`.exe`/`.dll`), and raw binary files natively in C++.
+No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target file directly into memory and parses ELF32/ELF64 (little- and big-endian), PE32/PE32+ (`.exe`/`.dll`), Mach-O, and raw binary files natively in C++.
 
 ## Features
 

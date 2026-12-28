@@ -4,3 +4,4 @@
 *.pkg.tar.*
 /fuzz/corpus/
 /fuzz/crashes/
+/.claude/
