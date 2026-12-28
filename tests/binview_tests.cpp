@@ -665,6 +665,26 @@ private slots:
         }
     }
 
+    void boundsSelfReferencingMangledNames() {
+        // Each step is a template of the previous type twice over, so the
+        // demangled text doubles; 60 steps would come to 2^60 bytes.
+        auto substitution = [](int n) {
+            if (n == 0)
+                return QString("S_");
+            return QString("S%1_").arg(QString::number(n - 1, 36).toUpper());
+        };
+        auto nested = [&](int steps) {
+            QString name = "_Z1f1AIiiE";
+            for (int i = 1; i <= steps; ++i)
+                name += "S_I" + substitution(i) + substitution(i) + "E";
+            return name;
+        };
+        QCOMPARE(BinaryParser::demangleSymbol(nested(1)),
+                 QString("f(A<int, int>, A<A<int, int>, A<int, int> >)"));
+        const QString bomb = nested(60);
+        QCOMPARE(BinaryParser::demangleSymbol(bomb), bomb);
+    }
+
     void rejectsWrappedElfStringTableOffsets() {
         // ELF64 with .shstrtab, .dynstr and .strtab placed at 2^64 - 16 with
         // size 0x100, and offsets of 0x11 so naive uint64_t addition wraps to

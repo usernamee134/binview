@@ -23,4 +23,7 @@ SOURCES += \
     src/theme.cpp \
     src/translator.cpp
 
+# The size-limited demangler. binutils, which gcc needs anyway, provides it.
+LIBS += -liberty
+
 RESOURCES += src/resources.qrc

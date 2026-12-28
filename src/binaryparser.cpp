@@ -9,10 +9,17 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <csetjmp>
 #include <cstdlib>
 #include <cstring>
-#include <cxxabi.h>
+#include <string>
 #include <utility>
+
+// From libiberty. Declared here because its header redeclares basename() in a
+// way that does not compile next to glibc's.
+extern "C" int cplus_demangle_v3_callback(const char *mangled, int options,
+                                          void (*callback)(const char *, size_t, void *),
+                                          void *opaque);
 
 namespace {
 
@@ -105,6 +112,50 @@ constexpr uint64_t kMaxNameLength = 4096;
 constexpr uint64_t kMaxSymbolsPerFile = 250000;
 constexpr uint64_t kMaxSymbolNameBytes = 16ULL * 1024 * 1024;
 constexpr uint64_t kMaxNoteEntries = 4096;
+
+// A mangled name can refer back to itself, so its output can double with every
+// ten bytes of input: 240 bytes demangle to 285 MB. abi::__cxa_demangle has no
+// limit on that, so the names go through libiberty, the same GCC code with a
+// callback, and the callback stops it.
+constexpr uint64_t kMaxDemangledLength = 64 * 1024;
+constexpr int kDemangleOptions = (1 << 0) | (1 << 4); // DMGL_PARAMS | DMGL_TYPES
+
+struct DemangleSink {
+    std::string text;
+    size_t limit = 0;
+    std::jmp_buf bail;
+};
+
+void appendDemangled(const char *chunk, size_t length, void *opaque) {
+    auto *sink = static_cast<DemangleSink *>(opaque);
+    // The demangler is C and holds no heap memory in this mode, so jumping out
+    // of it leaks nothing. The text is reserved up front and never reallocates.
+    if (length > sink->limit - sink->text.size())
+        std::longjmp(sink->bail, 1);
+    sink->text.append(chunk, length);
+}
+
+// Kept apart from its caller so that no object with a destructor lives in the
+// frame that setjmp returns to twice.
+bool runDemangler(const char *mangled, DemangleSink *sink) {
+    if (setjmp(sink->bail) != 0)
+        return false;
+    return cplus_demangle_v3_callback(mangled, kDemangleOptions, appendDemangled, sink) != 0;
+}
+
+// Takes what the demangler wrote out of *budget, whether or not the name was
+// kept, since it is the writing that takes the time.
+QString demangleWithin(const QString &raw, uint64_t *budget) {
+    if (*budget == 0 || !raw.startsWith("_Z"))
+        return raw;
+    const QByteArray utf8 = raw.toUtf8();
+    DemangleSink sink;
+    sink.limit = static_cast<size_t>(std::min<uint64_t>(*budget, kMaxDemangledLength));
+    sink.text.reserve(sink.limit);
+    const bool ok = runDemangler(utf8.constData(), &sink);
+    *budget -= sink.text.size();
+    return ok ? QString::fromStdString(sink.text) : raw;
+}
 
 // Section entropy is a heuristic ("is this section packed?"), so a sample
 // answers it as well as the whole section does -- and it has to be a sample,
@@ -944,23 +995,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             const QString dedupKey = sym.kind + ":" + sym.rawName + ":" + QString::number(sym.address);
             if (!seenSymbols.contains(dedupKey)) {
                 seenSymbols.insert(dedupKey);
-                if (demangledByteBudget > 0) {
-                    const QString demangled = BinaryParser::demangleSymbol(rawName);
-                    if (demangled != rawName) {
-                        const uint64_t demCost = static_cast<uint64_t>(demangled.size());
-                        if (demCost <= demangledByteBudget) {
-                            demangledByteBudget -= demCost;
-                            sym.name = demangled;
-                        } else {
-                            demangledByteBudget = 0;
-                            sym.name = rawName;
-                        }
-                    } else {
-                        sym.name = rawName;
-                    }
-                } else {
-                    sym.name = rawName;
-                }
+                sym.name = demangleWithin(rawName, &demangledByteBudget);
                 out.symbols.append(sym);
             }
         }
@@ -1222,6 +1257,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     };
 
     // Import Directory Table (Directory 1) + imphash collection.
+    uint64_t demangledByteBudget = kMaxSymbolNameBytes;
     QCryptographicHash impHash(QCryptographicHash::Md5);
     bool hasImpHashEntry = false;
     bool importsTruncated = false;
@@ -1290,7 +1326,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         uint64_t hintNameOff = 0;
                         if (peRvaToOffset(val & 0x7fffffffULL, out.sections, imageBase, &hintNameOff))
                             sym.rawName = r.cstring(hintNameOff + 2, 256);
-                        sym.name = BinaryParser::demangleSymbol(sym.rawName);
+                        sym.name = demangleWithin(sym.rawName, &demangledByteBudget);
                         sym.type = "FUNC";
                     }
                     if (!sym.rawName.isEmpty()) {
@@ -1346,7 +1382,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         sym.kind = "Export";
                         sym.type = isForwarder ? "FORWARD" : "FUNC";
                         sym.rawName = r.cstring(nOff, 256);
-                        sym.name = BinaryParser::demangleSymbol(sym.rawName);
+                        sym.name = demangleWithin(sym.rawName, &demangledByteBudget);
                         sym.address = (fnRva != 0 && !isForwarder) ? (imageBase + fnRva) : 0;
                         if (!sym.rawName.isEmpty()) {
                             const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
@@ -2408,19 +2444,8 @@ QString ParsedBinary::sectionForOffset(uint64_t offset) const {
 }
 
 QString BinaryParser::demangleSymbol(const QString &raw) {
-    if (!raw.startsWith("_Z"))
-        return raw;
-    const QByteArray utf8 = raw.toUtf8();
-    int status = 0;
-    char *demangled = abi::__cxa_demangle(utf8.constData(), nullptr, nullptr, &status);
-    if (status == 0 && demangled) {
-        const QString result = QString::fromUtf8(demangled);
-        std::free(demangled);
-        return result;
-    }
-    if (demangled)
-        std::free(demangled);
-    return raw;
+    uint64_t budget = kMaxDemangledLength;
+    return demangleWithin(raw, &budget);
 }
 
 double BinaryParser::shannonEntropy(const uint8_t *data, size_t size) {

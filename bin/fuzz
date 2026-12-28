@@ -33,7 +33,7 @@ build() {
         -DQT_NO_DEBUG \
         -I "$ROOT/src" $QT_INC \
         "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/fuzz_parse.cpp" \
-        $QT_LIB -o "$BIN"
+        $QT_LIB -liberty -o "$BIN"
 }
 
 synth_seeds() {
@@ -44,7 +44,7 @@ synth_seeds() {
     clang++ -std=c++17 -O1 -fPIC -DQT_NO_DEBUG \
         -I "$ROOT/src" -I "$ROOT/tests" $QT_INC \
         "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/make_seeds.cpp" \
-        $QT_LIB -o "$OUT/make_seeds"
+        $QT_LIB -liberty -o "$OUT/make_seeds"
     "$OUT/make_seeds" "$CORPUS"
 }
 
