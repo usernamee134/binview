@@ -8,8 +8,10 @@ ColumnLayout {
     spacing: 0
 
     property int selectedRow: 0
+    property int binaryRevision: 0
     property bool showVaColumn: false
-    property var inspectorData: backend.loaded ? backend.inspectOffset(selectedRow * 16) : ({})
+    property var inspectorData: (root.binaryRevision >= 0 && backend.loaded)
+        ? backend.inspectOffset(root.selectedRow * 16) : ({})
 
     function focusGoto() {
         gotoField.forceActiveFocus()
@@ -29,7 +31,7 @@ ColumnLayout {
         }
         function onBinaryChanged() {
             root.selectedRow = 0
-            root.inspectorData = backend.loaded ? backend.inspectOffset(0) : ({})
+            root.binaryRevision += 1
         }
     }
 

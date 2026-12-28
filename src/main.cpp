@@ -114,8 +114,13 @@ bool writeThroughPager(const QByteArray &data) {
     if (pipe(pipefd) != 0)
         return false;
 
+    const auto prevSigInt = std::signal(SIGINT, SIG_IGN);
+    const auto prevSigPipe = std::signal(SIGPIPE, SIG_IGN);
+
     const pid_t pid = fork();
     if (pid < 0) {
+        std::signal(SIGPIPE, prevSigPipe);
+        std::signal(SIGINT, prevSigInt);
         close(pipefd[0]);
         close(pipefd[1]);
         return false;
@@ -123,17 +128,18 @@ bool writeThroughPager(const QByteArray &data) {
 
     if (pid == 0) {
         close(pipefd[1]);
-        if (dup2(pipefd[0], STDIN_FILENO) < 0)
-            _exit(127);
-        close(pipefd[0]);
-        std::signal(SIGPIPE, SIG_DFL);
-        std::signal(SIGINT, SIG_DFL);
+        if (pipefd[0] != STDIN_FILENO) {
+            if (dup2(pipefd[0], STDIN_FILENO) < 0)
+                _exit(127);
+            close(pipefd[0]);
+        }
+        std::signal(SIGPIPE, prevSigPipe == SIG_IGN ? SIG_IGN : SIG_DFL);
+        std::signal(SIGINT, prevSigInt == SIG_IGN ? SIG_IGN : SIG_DFL);
         execvp(argv[0], argv.data());
         _exit(127);
     }
 
     close(pipefd[0]);
-    const auto prevSigPipe = std::signal(SIGPIPE, SIG_IGN);
     const char *ptr = data.constData();
     qsizetype remaining = data.size();
     while (remaining > 0) {
@@ -153,6 +159,7 @@ bool writeThroughPager(const QByteArray &data) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     std::signal(SIGPIPE, prevSigPipe);
+    std::signal(SIGINT, prevSigInt);
 
     // A pager killed by a signal (Ctrl-C) still showed the output; reprinting
     // the whole buffer to the terminal afterwards is far worse than nothing.
@@ -247,18 +254,36 @@ void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
     out << c.dim() << "(" << matched << " / " << p.strings.size() << " strings shown)" << c.reset() << "\n";
 }
 
+bool parseHexAddress(const QString &expr, uint64_t *out) {
+    QString s = expr.trimmed();
+    if (s.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+        s = s.mid(2);
+    if (s.isEmpty())
+        return false;
+    for (QChar ch : s) {
+        const char16_t u = ch.unicode();
+        const bool isHex = (u >= '0' && u <= '9')
+                        || (u >= 'a' && u <= 'f')
+                        || (u >= 'A' && u <= 'F');
+        if (!isHex)
+            return false;
+    }
+    bool ok = false;
+    const uint64_t val = static_cast<uint64_t>(s.toULongLong(&ok, 16));
+    if (!ok)
+        return false;
+    *out = val;
+    return true;
+}
+
 bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrExpr, uint64_t length, const Ansi &c, QString *errOut) {
     const uint8_t *data = backend.rawData();
     const size_t size = backend.rawSize();
     if (!data || size == 0)
         return false;
 
-    QString s = addrExpr.trimmed();
-    bool ok = false;
-    uint64_t val = s.startsWith("0x", Qt::CaseInsensitive) ? s.mid(2).toULongLong(&ok, 16) : s.toULongLong(&ok, 16);
-    if (!ok)
-        val = s.toULongLong(&ok, 10);
-    if (!ok) {
+    uint64_t val = 0;
+    if (!parseHexAddress(addrExpr, &val)) {
         if (errOut) *errOut = QString("Invalid hex offset/VA: %1").arg(addrExpr);
         return false;
     }
@@ -344,7 +369,8 @@ void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
         out << "  " << c.dim() << "Imphash:      " << c.reset() << p.imphash << "\n";
     if (!p.toolchain.isEmpty())
         out << "  " << c.dim() << "Toolchain:    " << c.reset() << p.toolchain << "\n";
-    out << "  " << c.dim() << "Stripped:     " << c.reset() << (p.stripped ? "Yes" : "No") << "\n";
+    if (p.valid && p.format.startsWith(QLatin1String("ELF")))
+        out << "  " << c.dim() << "Stripped:     " << c.reset() << (p.stripped ? "Yes" : "No") << "\n";
     out << "  " << c.dim() << "Entropy:      " << c.reset()
         << QString::number(p.overallEntropy, 'f', 2) << " / 8.00 [" << entropyBar(p.overallEntropy, 16) << "]\n";
     out << "  " << c.dim() << "SHA-256:      " << c.reset() << p.sha256 << "\n";
@@ -424,11 +450,14 @@ int runCli(int argc, char *argv[]) {
 
     QStringList positional;
     bool endOfOptions = false;
+    bool firstPositionalAfterEndOfOptions = false;
 
     for (int i = 1; i < args.size(); ++i) {
         const QString &a = args.at(i);
 
         if (endOfOptions || !a.startsWith('-') || a == "-") {
+            if (positional.isEmpty() && endOfOptions)
+                firstPositionalAfterEndOfOptions = true;
             positional.append(a);
             continue;
         }
@@ -516,7 +545,12 @@ int runCli(int argc, char *argv[]) {
     QString target;
     if (!positional.isEmpty()) {
         const QString first = positional.first();
-        if (first == "inspect" || first == "sections" || first == "symbols" || first == "strings") {
+        const bool hasExplicitMode = jsonFlag || allFlag || explicitSections || explicitSymbols
+                                  || explicitStrings || !hexAddr.isEmpty();
+        // With a mode flag a lone "strings" is a file of that name, but
+        // "symbols --json ./target" still names a subcommand and a file.
+        if (!firstPositionalAfterEndOfOptions && (!hasExplicitMode || positional.size() > 1)
+            && (first == "inspect" || first == "sections" || first == "symbols" || first == "strings")) {
             mode = first;
             target = positional.value(1);
         } else {
@@ -558,18 +592,22 @@ int runCli(int argc, char *argv[]) {
         QString hexErr;
         if (!printHexDump(bufOut, backend, hexAddr, hexLen, color, &hexErr)) {
             err << hexErr << "\n";
-            return 1;
+            return 2;
         }
     } else {
         const auto &p = backend.parsed();
-        if (mode == "sections" || (explicitSections && !explicitSymbols && !explicitStrings && !allFlag)) {
-            printSectionsTable(bufOut, p, color);
-        } else if (mode == "symbols" || (explicitSymbols && !explicitStrings && !allFlag)) {
-            printSymbolsTable(bufOut, p, color, filterText);
-        } else if (mode == "strings" || (explicitStrings && !explicitSymbols && !allFlag)) {
-            printStringsTable(bufOut, p, color, filterText);
+        const bool wantSections = (mode == "sections") || explicitSections;
+        const bool wantSymbols = (mode == "symbols") || explicitSymbols;
+        const bool wantStrings = (mode == "strings") || explicitStrings;
+        if (!allFlag && (wantSections || wantSymbols || wantStrings)) {
+            if (wantSections)
+                printSectionsTable(bufOut, p, color);
+            if (wantSymbols)
+                printSymbolsTable(bufOut, p, color, filterText);
+            if (wantStrings)
+                printStringsTable(bufOut, p, color, filterText);
         } else {
-            printFullReport(bufOut, p, color, allFlag || explicitSymbols, allFlag || explicitStrings, filterText);
+            printFullReport(bufOut, p, color, allFlag, allFlag, filterText);
         }
     }
     bufOut.flush();
@@ -583,11 +621,6 @@ int runCli(int argc, char *argv[]) {
 }
 
 bool shouldLaunchGui(int argc, char *argv[]) {
-    for (int i = 1; i < argc; ++i) {
-        const QString arg = QString::fromLocal8Bit(argv[i]);
-        if (arg == "--gui" || arg == "open")
-            return true;
-    }
     if (argc <= 1) {
         // Only a desktop/launcher start has no terminal on any of the three
         // standard streams. "binview | cat" or "binview > f" still has a tty on
@@ -595,6 +628,15 @@ bool shouldLaunchGui(int argc, char *argv[]) {
         return isatty(STDIN_FILENO) == 0
             && isatty(STDOUT_FILENO) == 0
             && isatty(STDERR_FILENO) == 0;
+    }
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (arg == "--")
+            break;
+        if (arg == "--gui" || (i == 1 && arg == "open"))
+            return true;
+        if (arg == "-f" || arg == "--filter" || arg == "--min" || arg == "--hex")
+            ++i;
     }
     return false;
 }
@@ -622,10 +664,19 @@ int main(int argc, char *argv[]) {
     Backend backend(&picker);
 
     const QStringList args = app.arguments();
+    bool endOfOptions = false;
     for (int i = 1; i < args.size(); ++i) {
         const QString &a = args.at(i);
-        if (a == "--gui" || a == "open" || a.startsWith('-'))
-            continue;
+        if (!endOfOptions) {
+            if (a == "--") {
+                endOfOptions = true;
+                continue;
+            }
+            if (a == "--gui" || (i == 1 && a == "open"))
+                continue;
+            if (a.startsWith('-') && a != "-")
+                continue;
+        }
         backend.openUrl(a);
         break;
     }

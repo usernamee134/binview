@@ -32,7 +32,10 @@ QString Translator::readLanguage(const QString &path) {
 }
 
 QString Translator::pluralCategory(const QString &language, long long count) {
-    const long long n = count < 0 ? -count : count, n10 = n % 10, n100 = n % 100;
+    const unsigned long long n = count < 0
+        ? (0ULL - static_cast<unsigned long long>(count))
+        : static_cast<unsigned long long>(count);
+    const unsigned long long n10 = n % 10, n100 = n % 100;
     const bool millions = n != 0 && n % 1000000 == 0;
     const bool teens = n100 >= 12 && n100 <= 14;
     const QString code = language;

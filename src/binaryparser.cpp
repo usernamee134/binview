@@ -104,6 +104,7 @@ constexpr uint64_t kMaxNameLength = 4096;
 // sections: that is 81.9M iterations, each one a string-table scan.
 constexpr uint64_t kMaxSymbolsPerFile = 250000;
 constexpr uint64_t kMaxSymbolNameBytes = 16ULL * 1024 * 1024;
+constexpr uint64_t kMaxNoteEntries = 4096;
 
 // Section entropy is a heuristic ("is this section packed?"), so a sample
 // answers it as well as the whole section does -- and it has to be a sample,
@@ -176,7 +177,7 @@ QString elfPhTypeName(uint32_t type) {
     }
 }
 
-QString elfShTypeName(uint32_t type) {
+QString elfShTypeName(uint32_t type, uint16_t machine) {
     switch (type) {
     case 0: return "NULL";
     case 1: return "PROGBITS";
@@ -202,7 +203,10 @@ QString elfShTypeName(uint32_t type) {
     case 0x6ffffffd: return "VERDEF";
     case 0x6ffffffe: return "VERNEED";
     case 0x6fffffff: return "VERSYM";
-    case 0x70000001: return "X86_64_UNWIND";
+    case 0x70000001:
+        if (machine == 62) return "X86_64_UNWIND";
+        if (machine == 40) return "ARM_EXIDX";
+        return QString("0x%1").arg(type, 0, 16);
     default: return QString("0x%1").arg(type, 0, 16);
     }
 }
@@ -286,15 +290,18 @@ QString machoFileTypeName(uint32_t ft) {
 }
 
 void parseElfNotesRegion(const ByteReader &r, uint64_t offset, uint64_t size,
-                         uint64_t align, ParsedBinary &out,
+                         uint64_t align, bool is64, uint16_t machine,
+                         uint64_t *noteBudget, ParsedBinary &out,
                          bool &hasIbt, bool &hasShstk, bool &hasBti, bool &hasPac) {
-    if (size < 12 || !r.inRange(offset, size))
+    if (size < 12 || !r.inRange(offset, size) || *noteBudget == 0)
         return;
     auto alignUp = [](uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); };
+    const uint64_t propAlign = is64 ? 8 : 4;
     uint64_t cur = offset;
     const uint64_t end = offset + size;
 
-    while (cur + 12 <= end) {
+    while (cur + 12 <= end && *noteBudget > 0) {
+        --(*noteBudget);
         uint32_t namesz = 0, descsz = 0, ntype = 0;
         if (!r.u32(cur, &namesz) || !r.u32(cur + 4, &descsz) || !r.u32(cur + 8, &ntype))
             break;
@@ -318,25 +325,26 @@ void parseElfNotesRegion(const ByteReader &r, uint64_t offset, uint64_t size,
             } else if (ntype == 5) { // NT_GNU_PROPERTY_TYPE_0
                 uint64_t pcur = descOff;
                 const uint64_t pend = descOff + descsz;
-                while (pcur + 8 <= pend) {
+                while (pcur + 8 <= pend && *noteBudget > 0) {
+                    --(*noteBudget);
                     uint32_t prType = 0, prDatasz = 0;
                     if (!r.u32(pcur, &prType) || !r.u32(pcur + 4, &prDatasz))
                         break;
                     if (prDatasz > pend - (pcur + 8))
                         break;
-                    if (prType == 0xc0000002 && prDatasz >= 4) { // GNU_PROPERTY_X86_FEATURE_1_AND
+                    if ((machine == 62 || machine == 3) && prType == 0xc0000002 && prDatasz >= 4) { // GNU_PROPERTY_X86_FEATURE_1_AND
                         uint32_t bits = 0;
                         if (r.u32(pcur + 8, &bits)) {
                             hasIbt = hasIbt || ((bits & 0x1u) != 0);
                             hasShstk = hasShstk || ((bits & 0x2u) != 0);
                         }
-                    } else if (prType == 0xc0000000 && prDatasz >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+                    } else if (machine == 183 && prType == 0xc0000000 && prDatasz >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
                         uint32_t bits = 0;
                         if (r.u32(pcur + 8, &bits)) {
                             hasBti = hasBti || ((bits & 0x1u) != 0);
                             hasPac = hasPac || ((bits & 0x2u) != 0);
                         }
-                    } else if (prType == 0xc0008002 && prDatasz >= 4 && out.isaLevel.isEmpty()) { // GNU_PROPERTY_X86_ISA_1_NEEDED
+                    } else if (machine == 62 && prType == 0xc0008002 && prDatasz >= 4 && out.isaLevel.isEmpty()) { // GNU_PROPERTY_X86_ISA_1_NEEDED
                         uint32_t bits = 0;
                         if (r.u32(pcur + 8, &bits)) {
                             if (bits & 0x8u) out.isaLevel = "x86-64-v4";
@@ -345,7 +353,7 @@ void parseElfNotesRegion(const ByteReader &r, uint64_t offset, uint64_t size,
                             else if (bits & 0x1u) out.isaLevel = "x86-64-v1 (baseline)";
                         }
                     }
-                    const uint64_t step = alignUp(8 + static_cast<uint64_t>(prDatasz), align);
+                    const uint64_t step = alignUp(8 + static_cast<uint64_t>(prDatasz), propAlign);
                     if (step == 0 || pcur + step <= pcur)
                         break;
                     pcur += step;
@@ -376,14 +384,32 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     }
     const uint8_t elfClass = data[4];
     const uint8_t elfData = data[5];
-    const bool is64 = (elfClass == 2);
+    // Linux does not check EI_CLASS or EI_DATA when it executes a file, and
+    // corrupting them is a known way to blind analysis tools, so an invalid
+    // value is worked around rather than refused: assume little-endian, and
+    // take the class from e_machine where that settles it.
     const bool isLe = (elfData != 2);
+    bool is64 = (elfClass == 2);
+    if (elfClass != 1 && elfClass != 2 && size >= 20) {
+        uint16_t machine = 0;
+        ByteReader(data, size, isLe).u16(18, &machine);
+        is64 = (machine == 62 || machine == 183);
+    }
 
     out.format = is64 ? "ELF64" : "ELF32";
     out.endianness = isLe ? "Little-Endian" : "Big-Endian";
 
     ByteReader r(data, size, isLe);
     uint64_t entropyBudget = kEntropyBudgetBytes;
+    uint64_t noteBudget = kMaxNoteEntries;
+    auto readTableString = [&](uint64_t tblOff, uint64_t tblSize, uint64_t nameOff) -> QString {
+        if (tblOff >= r.size())
+            return {};
+        const uint64_t avail = std::min<uint64_t>(tblSize, r.size() - tblOff);
+        if (nameOff >= avail)
+            return {};
+        return r.cstring(tblOff + nameOff, std::min<uint64_t>(avail - nameOff, kMaxNameLength));
+    };
     uint16_t eType = 0, eMachine = 0, ePhentsize = 0, ePhnum = 0, eShentsize = 0, eShnum = 0, eShstrndx = 0;
     uint64_t eEntry = 0, ePhoff = 0, eShoff = 0;
 
@@ -435,7 +461,29 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     const uint64_t shdrSize = is64 ? 64 : 40;
     const uint64_t phdrSize = is64 ? 56 : 32;
 
+    // e_shentsize and e_phentsize are the strides the two header loops step by,
+    // so a stride below the architecture's real header size is not a harmless
+    // lie: at 0 every iteration re-reads header 0 and reports it up to 4096
+    // times over, and at any value under 64 (40 for ELF32) consecutive entries
+    // overlap, so no field read out of them is the field it claims to be.
+    // readelf -h reports exactly 64 and 56 on all of /usr/bin/ls, /usr/bin/bash,
+    // libQt6Gui, libstdc++ and libLLVM, and no linker emits anything else, so a
+    // short stride means the table is fiction and the table is dropped. That is
+    // deliberately not an out.error: the ELF header, the notes and the string
+    // scan all still hold, a parse that reports what it does know is worth more
+    // than a bare error line, and both tables are optional in a valid ELF
+    // anyway -- an ET_REL object carries no program headers and e_shoff 0 means
+    // no sections -- so every reader downstream already copes with an empty one.
+    const bool shdrStrideValid = (eShentsize >= shdrSize);
+    const bool phdrStrideValid = (ePhentsize >= phdrSize);
+
+    uint64_t shdrsThatFit = 0;
+    if (shdrStrideValid && eShoff != 0 && size >= shdrSize && eShoff <= size - shdrSize)
+        shdrsThatFit = (size - shdrSize - eShoff) / eShentsize + 1;
+
     auto readShdr = [&](uint64_t index, RawShdr *sh) {
+        if (index >= shdrsThatFit)
+            return false;
         const uint64_t off = eShoff + index * eShentsize;
         if (!r.inRange(off, shdrSize))
             return false;
@@ -472,36 +520,18 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         return true;
     };
 
-    // e_shentsize and e_phentsize are the strides the two header loops step by,
-    // so a stride below the architecture's real header size is not a harmless
-    // lie: at 0 every iteration re-reads header 0 and reports it up to 4096
-    // times over, and at any value under 64 (40 for ELF32) consecutive entries
-    // overlap, so no field read out of them is the field it claims to be.
-    // readelf -h reports exactly 64 and 56 on all of /usr/bin/ls, /usr/bin/bash,
-    // libQt6Gui, libstdc++ and libLLVM, and no linker emits anything else, so a
-    // short stride means the table is fiction and the table is dropped. That is
-    // deliberately not an out.error: the ELF header, the notes and the string
-    // scan all still hold, a parse that reports what it does know is worth more
-    // than a bare error line, and both tables are optional in a valid ELF
-    // anyway -- an ET_REL object carries no program headers and e_shoff 0 means
-    // no sections -- so every reader downstream already copes with an empty one.
-    const bool shdrStrideValid = (eShentsize >= shdrSize);
-    const bool phdrStrideValid = (ePhentsize >= phdrSize);
-
     // Extended numbering parks the counts that outgrew the ELF header's 16-bit
     // fields in section header 0, which is otherwise all zeroes: sh_size holds
     // the real e_shnum, sh_link the real e_shstrndx and sh_info the real
     // e_phnum. Header 0 has to be read here, ahead of the program header loop,
     // because PN_XNUM is the case that moves the segment count into it.
     RawShdr shdr0;
-    const bool haveShdr0 = shdrStrideValid && readShdr(0, &shdr0);
+    const bool haveShdr0 = readShdr(0, &shdr0);
 
-    uint64_t phnum = ePhnum;
-    if (ePhnum == kPnXnum && haveShdr0)
-        phnum = shdr0.info;
+    uint64_t phnum = (ePhnum == kPnXnum) ? (haveShdr0 ? shdr0.info : 0) : ePhnum;
 
     // Program Headers (Segments)
-    const uint64_t maxPh = phdrStrideValid ? std::min<uint64_t>(phnum, 512) : 0;
+    const uint64_t maxPh = (phdrStrideValid && ePhoff != 0) ? std::min<uint64_t>(phnum, 512) : 0;
     for (uint64_t i = 0; i < maxPh; ++i) {
         const uint64_t off = ePhoff + i * ePhentsize;
         if (!r.inRange(off, phdrSize))
@@ -548,24 +578,26 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             out.imageBase = pVaddr;
             hasImageBase = true;
         }
-        if (pType == 2) { // PT_DYNAMIC
+        if (pType == 2 && pFilesz > 0 && r.inRange(pOffset, pFilesz)) { // PT_DYNAMIC
             dynOffset = pOffset;
             dynSize = pFilesz;
         }
-        if (pType == 3 && pFilesz > 0) // PT_INTERP
+        if (pType == 3 && pFilesz > 0 && out.interpreter.isEmpty()) // PT_INTERP
             out.interpreter = r.cstring(pOffset, std::min<uint64_t>(pFilesz, 256));
         if (pType == 4 && pFilesz > 0) { // PT_NOTE
-            const uint64_t noteAlign = (pAlign == 8) ? 8 : 4;
-            parseElfNotesRegion(r, pOffset, pFilesz, noteAlign, out, hasIbt, hasShstk, hasBti, hasPac);
+            const uint64_t noteAlign = (is64 && pAlign == 8) ? 8 : 4;
+            parseElfNotesRegion(r, pOffset, pFilesz, noteAlign, is64, eMachine, &noteBudget,
+                                out, hasIbt, hasShstk, hasBti, hasPac);
         }
-        if (pType == 0x6474e551) { // PT_GNU_STACK
+        if (pType == 0x6474e551) { // PT_GNU_STACK; the kernel obeys the last one
             hasGnuStack = true;
             stackExecutable = seg.executable;
         }
         if (pType == 0x6474e552) // PT_GNU_RELRO
             hasGnuRelro = true;
         if (pType == 0x6474e553 && pFilesz > 0) // PT_GNU_PROPERTY
-            parseElfNotesRegion(r, pOffset, pFilesz, is64 ? 8 : 4, out, hasIbt, hasShstk, hasBti, hasPac);
+            parseElfNotesRegion(r, pOffset, pFilesz, is64 ? 8 : 4, is64, eMachine, &noteBudget,
+                                out, hasIbt, hasShstk, hasBti, hasPac);
     }
 
     // Section Headers. A file with 65536 or more of them cannot say so in
@@ -574,7 +606,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     // showed an empty section table, which also emptied the symbol list, since
     // the symbol tables are found by walking the sections.
     uint64_t shnum = eShnum;
-    if (eShnum == 0 && eShoff != 0 && haveShdr0)
+    if (eShnum == 0 && haveShdr0)
         shnum = shdr0.size;
 
     // The resolved count is as much the file's claim as e_shnum was, so it gets
@@ -584,9 +616,6 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     // count is used for before that: sh_size is 64 bits wide, and a file that
     // claims 0xffffffffffffffff sections would otherwise hand that straight to
     // QVector::reserve.
-    uint64_t shdrsThatFit = 0;
-    if (shdrStrideValid && size >= shdrSize && eShoff <= size - shdrSize)
-        shdrsThatFit = (size - shdrSize - eShoff) / eShentsize + 1;
     const uint64_t maxSh = std::min<uint64_t>(std::min<uint64_t>(shnum, 4096), shdrsThatFit);
 
     if (shnum > 4096 && maxSh == 4096) {
@@ -605,55 +634,79 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
     // SHN_XINDEX in e_shstrndx is the same escape as a zero e_shnum: the index
     // of the section name string table outgrew the header field and sits in
-    // sh_link of section header 0. The old bounds test (e_shstrndx < section
-    // count) rejected it silently, because 0xffff is never a real index, and
-    // every section in such a file came back named ".sec_N".
+    // sh_link of section header 0. Read the target header directly with
+    // readShdr so a .shstrtab past the 4096-section cap still resolves, and
+    // ignore SHN_UNDEF (0), where sh_size holds the extended section count.
     uint64_t shstrIndex = eShstrndx;
-    if (eShstrndx == kShnXindex && haveShdr0)
-        shstrIndex = shdr0.link;
+    if (eShstrndx == kShnXindex)
+        shstrIndex = haveShdr0 ? shdr0.link : kShnUndef;
 
     uint64_t shstrOffset = 0, shstrSize = 0;
-    if (shstrIndex < static_cast<uint64_t>(rawSections.size())) {
-        shstrOffset = rawSections[static_cast<qsizetype>(shstrIndex)].offset;
-        shstrSize = rawSections[static_cast<qsizetype>(shstrIndex)].size;
+    if (shstrIndex != kShnUndef && shstrIndex < shnum) {
+        RawShdr shstrSec;
+        if (readShdr(shstrIndex, &shstrSec) && shstrSec.type != 0 && shstrSec.type != 8) {
+            shstrOffset = shstrSec.offset;
+            shstrSize = shstrSec.size;
+        }
     }
 
     bool hasSymtab = false;
     uint64_t dynstrOffset = 0, dynstrSize = 0;
+    uint32_t dynLink = 0;
     for (int i = 0; i < rawSections.size(); ++i) {
         const auto &sh = rawSections[i];
         BinarySection sec;
-        if (shstrSize > 0 && sh.nameOff < shstrSize)
-            sec.name = r.cstring(shstrOffset + sh.nameOff,
-                                 std::min<uint64_t>(shstrSize - sh.nameOff, kMaxNameLength));
+        if (sh.type != 0 && shstrSize > 0)
+            sec.name = readTableString(shstrOffset, shstrSize, sh.nameOff);
         if (sec.name.isEmpty())
             sec.name = (i == 0) ? "(null)" : QString(".sec_%1").arg(i);
-        sec.type = elfShTypeName(sh.type);
+        sec.type = elfShTypeName(sh.type, eMachine);
         sec.virtualAddress = sh.addr;
         sec.fileOffset = sh.offset;
-        sec.virtualSize = sh.size;
-        sec.fileSize = (sh.type == 8) ? 0 : sh.size;
-        sec.readable = (sh.flags & 0x2) != 0 || sec.fileSize > 0;
-        sec.writable = (sh.flags & 0x1) != 0;
-        sec.executable = (sh.flags & 0x4) != 0;
-        if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
-            sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
+        if (sh.type == 0) {
+            // SHT_NULL carries no section data; in header 0 sh_size is the
+            // extended section count rather than a byte length.
+            sec.virtualSize = 0;
+            sec.fileSize = 0;
+        } else {
+            sec.virtualSize = sh.size;
+            sec.fileSize = (sh.type == 8) ? 0 : sh.size;
+            sec.readable = (sh.flags & 0x2) != 0 || sec.fileSize > 0;
+            sec.writable = (sh.flags & 0x1) != 0;
+            sec.executable = (sh.flags & 0x4) != 0;
+            if (sec.fileSize > 0 && r.inRange(sec.fileOffset, sec.fileSize))
+                sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
+        }
 
         if (sh.type == 2)
             hasSymtab = true;
-        if (sh.type == 6 && dynSize == 0) {
-            dynOffset = sh.offset;
-            dynSize = sh.size;
+        if (sh.type == 6) {
+            if (dynSize == 0 && sh.size > 0 && r.inRange(sh.offset, sh.size)) {
+                dynOffset = sh.offset;
+                dynSize = sh.size;
+            }
+            if (dynLink == 0 && sh.link != kShnUndef)
+                dynLink = sh.link;
         }
-        if (sec.name == ".dynstr") {
+        if (sec.name == ".dynstr" && sh.type != 0 && sh.type != 8 && dynstrSize == 0) {
             dynstrOffset = sh.offset;
             dynstrSize = sh.size;
         }
         if (sh.type == 7 && sec.fileSize > 0) { // SHT_NOTE fallback if PT_NOTE omitted
-            const uint64_t noteAlign = (sh.addralign == 8) ? 8 : 4;
-            parseElfNotesRegion(r, sec.fileOffset, sec.fileSize, noteAlign, out, hasIbt, hasShstk, hasBti, hasPac);
+            const uint64_t noteAlign = (is64 && sh.addralign == 8) ? 8 : 4;
+            parseElfNotesRegion(r, sec.fileOffset, sec.fileSize, noteAlign, is64, eMachine, &noteBudget,
+                                out, hasIbt, hasShstk, hasBti, hasPac);
         }
         out.sections.append(sec);
+    }
+
+    if (dynLink != kShnUndef && dynLink < shnum) {
+        RawShdr dynstrSec;
+        if (readShdr(dynLink, &dynstrSec) && dynstrSec.type != 0 && dynstrSec.type != 8
+            && dynstrSec.offset < r.size() && dynstrSec.size > 0) {
+            dynstrOffset = dynstrSec.offset;
+            dynstrSize = dynstrSec.size;
+        }
     }
 
     // Parse DT_* dynamic entries.
@@ -667,34 +720,75 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (dynSize > 0 && r.inRange(dynOffset, dynSize)) {
         const uint64_t entrySize = is64 ? 16 : 8;
         const uint64_t count = std::min<uint64_t>(dynSize / entrySize, 4096);
-        for (uint64_t i = 0; i < count; ++i) {
-            const uint64_t off = dynOffset + i * entrySize;
-            uint64_t tag = 0, val = 0;
+        auto readDyn = [&](uint64_t idx, uint64_t *tagOut, uint64_t *valOut) {
+            const uint64_t off = dynOffset + idx * entrySize;
             if (is64) {
-                r.u64(off, &tag);
-                r.u64(off + 8, &val);
+                r.u64(off, tagOut);
+                r.u64(off + 8, valOut);
             } else {
                 uint32_t t32 = 0, v32 = 0;
                 r.u32(off, &t32);
                 r.u32(off + 4, &v32);
-                tag = t32;
-                val = v32;
+                *tagOut = t32;
+                *valOut = v32;
             }
+        };
+
+        // Section headers are optional for linked ELF images: fall back to
+        // DT_STRTAB + DT_STRSZ translated through PT_LOAD when no .dynstr
+        // section header was resolved.
+        if (dynstrSize == 0 || dynstrOffset >= r.size()) {
+            bool hasDtStrtab = false;
+            uint64_t dtStrtab = 0, dtStrsz = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                uint64_t tag = 0, val = 0;
+                readDyn(i, &tag, &val);
+                if (tag == 0)
+                    break;
+                if (tag == 5) { // DT_STRTAB
+                    dtStrtab = val;
+                    hasDtStrtab = true;
+                } else if (tag == 10) { // DT_STRSZ
+                    dtStrsz = val;
+                }
+            }
+            if (hasDtStrtab && dtStrsz > 0) {
+                for (const auto &seg : out.segments) {
+                    if (seg.type != QLatin1String("PT_LOAD") || seg.fileSize == 0)
+                        continue;
+                    if (dtStrtab >= seg.virtualAddress && dtStrtab - seg.virtualAddress < seg.fileSize) {
+                        const uint64_t delta = dtStrtab - seg.virtualAddress;
+                        if (seg.fileOffset <= r.size() && delta < r.size() - seg.fileOffset) {
+                            dynstrOffset = seg.fileOffset + delta;
+                            dynstrSize = std::min<uint64_t>(dtStrsz, seg.fileSize - delta);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t tag = 0, val = 0;
+            readDyn(i, &tag, &val);
             if (tag == 0)
                 break;
-            if (tag == 1 && dynstrSize > 0 && val < dynstrSize) {
-                const QString lib = r.cstring(dynstrOffset + val,
-                                              std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
+            if (tag == 1 && dynstrSize > 0) {
+                const QString lib = readTableString(dynstrOffset, dynstrSize, val);
                 if (!lib.isEmpty() && !seenLibraries.contains(lib)) {
                     seenLibraries.insert(lib);
                     out.neededLibraries.append(lib);
                 }
-            } else if (tag == 15 && dynstrSize > 0 && val < dynstrSize) {
-                rpath = r.cstring(dynstrOffset + val, std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
+            } else if (tag == 15 && dynstrSize > 0) {
+                const QString p = readTableString(dynstrOffset, dynstrSize, val);
+                if (!p.isEmpty())
+                    rpath = p;
             } else if (tag == 22) {
                 hasTextRel = true;
-            } else if (tag == 29 && dynstrSize > 0 && val < dynstrSize) {
-                runpath = r.cstring(dynstrOffset + val, std::min<uint64_t>(dynstrSize - val, kMaxNameLength));
+            } else if (tag == 29 && dynstrSize > 0) {
+                const QString p = readTableString(dynstrOffset, dynstrSize, val);
+                if (!p.isEmpty())
+                    runpath = p;
             } else if (tag == 24) {
                 bindNow = true;
             } else if (tag == 30) {
@@ -713,6 +807,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     QSet<QString> seenSymbols;
     uint64_t symbolBudget = kMaxSymbolsPerFile;
     uint64_t nameByteBudget = kMaxSymbolNameBytes;
+    uint64_t demangledByteBudget = kMaxSymbolNameBytes;
 
     // A symbol whose st_shndx reads SHN_XINDEX keeps its real section index in
     // a parallel SHT_SYMTAB_SHNDX table: one 32-bit index per symbol, in the
@@ -731,9 +826,11 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         const auto &sh = rawSections[sIdx];
         if (sh.type != 2 && sh.type != 11)
             continue;
-        if (sh.link >= static_cast<uint32_t>(rawSections.size()))
+        if (sh.link == kShnUndef || sh.link >= shnum)
             continue;
-        const auto &strSec = rawSections[sh.link];
+        RawShdr strSec;
+        if (!readShdr(sh.link, &strSec) || strSec.type == 0 || strSec.type == 8)
+            continue;
         const uint64_t entSize = sh.entsize > 0 ? sh.entsize : (is64 ? 24 : 16);
         if (entSize < (is64 ? 24 : 16) || !r.inRange(sh.offset, sh.size))
             continue;
@@ -774,10 +871,9 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 stSize = s32;
             }
 
-            if (stName == 0 || stName >= strSec.size)
+            if (stName == 0)
                 continue;
-            const QString rawName = r.cstring(strSec.offset + stName,
-                                              std::min<uint64_t>(strSec.size - stName, kMaxNameLength));
+            const QString rawName = readTableString(strSec.offset, strSec.size, stName);
             if (rawName.isEmpty())
                 continue;
             // Names are kept twice over, in the symbol and in the dedup key, so
@@ -787,19 +883,6 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             if (nameCost > nameByteBudget)
                 break;
             nameByteBudget -= nameCost;
-
-            if (rawName == "__stack_chk_fail" || rawName == "__stack_chk_guard")
-                hasCanary = true;
-            if (isDyn && rawName.endsWith("_chk") && rawName != "__stack_chk_fail")
-                hasFortify = true;
-
-            BinarySymbol sym;
-            sym.rawName = rawName;
-            sym.name = BinaryParser::demangleSymbol(rawName);
-            sym.type = elfSymType(stInfo);
-            sym.binding = elfSymBinding(stInfo);
-            sym.address = stValue;
-            sym.size = stSize;
 
             uint32_t secIndex = stShndx;
             bool secIndexKnown = true;
@@ -811,7 +894,22 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     secIndexKnown = false;
             }
 
-            if (secIndexKnown && secIndex == kShnUndef) {
+            const bool isUndef = secIndexKnown && secIndex == kShnUndef;
+            if (rawName == "__stack_chk_fail" || rawName == "__stack_chk_guard"
+                || rawName == "__stack_chk_fail_local")
+                hasCanary = true;
+            if (isDyn && isUndef && rawName.size() > 6
+                && rawName.startsWith(QLatin1String("__")) && rawName.endsWith(QLatin1String("_chk")))
+                hasFortify = true;
+
+            BinarySymbol sym;
+            sym.rawName = rawName;
+            sym.type = elfSymType(stInfo);
+            sym.binding = elfSymBinding(stInfo);
+            sym.address = stValue;
+            sym.size = stSize;
+
+            if (isUndef) {
                 sym.kind = "Import";
                 sym.section = "UND";
             } else {
@@ -846,6 +944,23 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             const QString dedupKey = sym.kind + ":" + sym.rawName + ":" + QString::number(sym.address);
             if (!seenSymbols.contains(dedupKey)) {
                 seenSymbols.insert(dedupKey);
+                if (demangledByteBudget > 0) {
+                    const QString demangled = BinaryParser::demangleSymbol(rawName);
+                    if (demangled != rawName) {
+                        const uint64_t demCost = static_cast<uint64_t>(demangled.size());
+                        if (demCost <= demangledByteBudget) {
+                            demangledByteBudget -= demCost;
+                            sym.name = demangled;
+                        } else {
+                            demangledByteBudget = 0;
+                            sym.name = rawName;
+                        }
+                    } else {
+                        sym.name = rawName;
+                    }
+                } else {
+                    sym.name = rawName;
+                }
                 out.symbols.append(sym);
             }
         }
@@ -864,34 +979,43 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
     out.stripped = !hasSymtab;
 
-    const bool isPie = (eType == 3);
-    out.mitigations.append({
-        "PIE",
-        isPie ? "Enabled" : "Disabled",
-        isPie ? "good" : "bad",
-        isPie ? "ET_DYN allows kernel ASLR randomization of binary base address."
-              : "Fixed load address (ET_EXEC); compile with -fPIE -pie."
-    });
+    if (eType == 2 || eType == 3) {
+        const bool isPie = (eType == 3);
+        out.mitigations.append({
+            "PIE",
+            isPie ? "Enabled" : "Disabled",
+            isPie ? "good" : "bad",
+            isPie ? "ET_DYN allows kernel ASLR randomization of binary base address."
+                  : "Fixed load address (ET_EXEC); compile with -fPIE -pie."
+        });
 
-    const bool nxEnabled = hasGnuStack && !stackExecutable;
-    out.mitigations.append({
-        "NX",
-        nxEnabled ? "Enabled" : (hasGnuStack ? "Disabled" : "Unknown"),
-        nxEnabled ? "good" : "bad",
-        nxEnabled ? "PT_GNU_STACK lacks PF_X (non-executable stack)."
-                  : "Stack segment is executable or PT_GNU_STACK is absent."
-    });
+        const bool nxEnabled = hasGnuStack && !stackExecutable;
+        out.mitigations.append({
+            "NX",
+            nxEnabled ? "Enabled" : (hasGnuStack ? "Disabled" : "Unknown"),
+            nxEnabled ? "good" : "bad",
+            nxEnabled ? "PT_GNU_STACK lacks PF_X (non-executable stack)."
+                      : "Stack segment is executable or PT_GNU_STACK is absent."
+        });
 
-    const QString relroStatus = hasGnuRelro ? (bindNow ? "Full" : "Partial") : "None";
-    out.mitigations.append({
-        "RELRO",
-        relroStatus,
-        (hasGnuRelro && bindNow) ? "good" : (hasGnuRelro ? "warn" : "bad"),
-        (hasGnuRelro && bindNow)
-            ? "PT_GNU_RELRO + BIND_NOW makes GOT entries read-only before main()."
-            : (hasGnuRelro ? "PT_GNU_RELRO present, but lazy binding leaves .got.plt writable (-Wl,-z,relro,-z,now)."
-                           : "No PT_GNU_RELRO segment; relocation tables remain writable.")
-    });
+        const QString relroStatus = hasGnuRelro ? (bindNow ? "Full" : "Partial") : "None";
+        out.mitigations.append({
+            "RELRO",
+            relroStatus,
+            (hasGnuRelro && bindNow) ? "good" : (hasGnuRelro ? "warn" : "bad"),
+            (hasGnuRelro && bindNow)
+                ? "PT_GNU_RELRO + BIND_NOW makes GOT entries read-only before main()."
+                : (hasGnuRelro ? "PT_GNU_RELRO present, but lazy binding leaves .got.plt writable (-Wl,-z,relro,-z,now)."
+                               : "No PT_GNU_RELRO segment; relocation tables remain writable.")
+        });
+    } else {
+        const QString naDetail = (eType == 1)
+            ? QStringLiteral("Not applicable to relocatable object files (ET_REL); decided at link time.")
+            : QStringLiteral("Not applicable to %1.").arg(out.fileType);
+        out.mitigations.append({"PIE", "N/A", "info", naDetail});
+        out.mitigations.append({"NX", "N/A", "info", naDetail});
+        out.mitigations.append({"RELRO", "N/A", "info", naDetail});
+    }
 
     out.mitigations.append({
         "Stack Canary",
@@ -950,19 +1074,29 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         });
     }
 
-    if (!rpath.isEmpty() || !runpath.isEmpty()) {
+    if (!rpath.isEmpty()) {
         out.mitigations.append({
-            !rpath.isEmpty() ? "RPATH" : "RUNPATH",
+            "RPATH",
             "Set",
             "warn",
-            !rpath.isEmpty() ? rpath : runpath
+            rpath
+        });
+    }
+    if (!runpath.isEmpty()) {
+        out.mitigations.append({
+            "RUNPATH",
+            "Set",
+            "warn",
+            runpath
         });
     }
 }
 
 bool peRvaToOffset(uint64_t rva, const QVector<BinarySection> &sections, uint64_t imageBase, uint64_t *offsetOut) {
+    if (rva == 0)
+        return false;
     for (const auto &sec : sections) {
-        const uint64_t secRva = sec.virtualAddress >= imageBase ? (sec.virtualAddress - imageBase) : sec.virtualAddress;
+        const uint64_t secRva = sec.virtualAddress - imageBase;
         const uint64_t span = std::max(sec.virtualSize, sec.fileSize);
         if (rva >= secRva && rva < secRva + span) {
             const uint64_t delta = rva - secRva;
@@ -990,7 +1124,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
 
     uint16_t machine = 0, numSections = 0, optSize = 0, characteristics = 0;
     uint32_t timeDateStamp = 0;
-    const uint64_t coffOff = peOff + 4;
+    const uint64_t coffOff = static_cast<uint64_t>(peOff) + 4;
     r.u16(coffOff, &machine);
     r.u16(coffOff + 2, &numSections);
     r.u32(coffOff + 4, &timeDateStamp);
@@ -1014,6 +1148,12 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     out.endianness = "Little-Endian";
     out.architecture = peMachineName(machine);
     out.fileType = (characteristics & 0x2000) ? "DLL" : "Windows Executable";
+
+    const uint64_t minOptSize = is64 ? 112 : 96;
+    if (optSize < minOptSize || !r.inRange(optOff, optSize)) {
+        out.error = "Truncated PE optional header";
+        return;
+    }
 
     uint32_t entryRva = 0;
     uint64_t imageBase = 0;
@@ -1039,7 +1179,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     }
 
     out.imageBase = imageBase;
-    out.entryPoint = imageBase + entryRva;
+    out.entryPoint = entryRva != 0 ? (imageBase + entryRva) : 0;
     out.subsystem = peSubsystemName(subsystem);
 
     const uint64_t secTableOff = optOff + optSize;
@@ -1074,19 +1214,25 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         out.sections.append(sec);
     }
 
+    const uint64_t maxDirs = std::min<uint64_t>(numDataDirs, (optSize - minOptSize) / 8);
     auto readDataDir = [&](uint32_t index, uint32_t *rvaOut, uint32_t *szOut) -> bool {
-        if (index >= numDataDirs) return false;
+        if (index >= maxDirs) return false;
         const uint64_t off = dataDirOff + static_cast<uint64_t>(index) * 8;
         return r.u32(off, rvaOut) && r.u32(off + 4, szOut) && *rvaOut != 0 && *szOut != 0;
     };
 
     // Import Directory Table (Directory 1) + imphash collection.
-    QStringList impHashParts;
+    QCryptographicHash impHash(QCryptographicHash::Md5);
+    bool hasImpHashEntry = false;
+    bool importsTruncated = false;
+    uint64_t symbolBudget = kMaxSymbolsPerFile;
+    uint64_t nameByteBudget = kMaxSymbolNameBytes;
+    QSet<QString> seenLibraries;
     uint32_t impRva = 0, impSize = 0;
     if (readDataDir(1, &impRva, &impSize)) {
         uint64_t impOff = 0;
         if (peRvaToOffset(impRva, out.sections, imageBase, &impOff)) {
-            for (int d = 0; d < 512; ++d) {
+            for (int d = 0; d < 512 && !importsTruncated; ++d) {
                 const uint64_t descOff = impOff + static_cast<uint64_t>(d) * 20;
                 uint32_t origFirstThunk = 0, nameRva = 0, firstThunk = 0;
                 if (!r.u32(descOff, &origFirstThunk) || !r.u32(descOff + 12, &nameRva) || !r.u32(descOff + 16, &firstThunk))
@@ -1097,8 +1243,12 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                 if (!peRvaToOffset(nameRva, out.sections, imageBase, &dllNameOff))
                     continue;
                 const QString dllName = r.cstring(dllNameOff, 256);
-                if (!dllName.isEmpty() && !out.neededLibraries.contains(dllName))
+                if (dllName.isEmpty())
+                    continue;
+                if (!seenLibraries.contains(dllName)) {
+                    seenLibraries.insert(dllName);
                     out.neededLibraries.append(dllName);
+                }
 
                 QString dllBase = dllName.toLower();
                 for (const char *ext : {".dll", ".ocx", ".sys"}) {
@@ -1130,7 +1280,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     BinarySymbol sym;
                     sym.kind = "Import";
                     sym.library = dllName;
-                    sym.address = imageBase + firstThunk + static_cast<uint64_t>(t) * step;
+                    sym.address = firstThunk != 0 ? (imageBase + firstThunk + static_cast<uint64_t>(t) * step) : 0;
                     const bool byOrdinal = is64 ? ((val & (1ULL << 63)) != 0) : ((val & (1ULL << 31)) != 0);
                     if (byOrdinal) {
                         sym.type = "ORDINAL";
@@ -1144,17 +1294,28 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         sym.type = "FUNC";
                     }
                     if (!sym.rawName.isEmpty()) {
-                        impHashParts.append(dllBase + "." + sym.rawName.toLower());
+                        const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
+                                                + static_cast<uint64_t>(sym.name.size())
+                                                + static_cast<uint64_t>(dllName.size());
+                        if (symbolBudget == 0 || nameCost > nameByteBudget) {
+                            importsTruncated = true;
+                            break;
+                        }
+                        --symbolBudget;
+                        nameByteBudget -= nameCost;
+                        if (hasImpHashEntry)
+                            impHash.addData(QByteArrayView(",", 1));
+                        const QByteArray part = (dllBase + QLatin1Char('.') + sym.rawName.toLower()).toUtf8();
+                        impHash.addData(QByteArrayView(part.constData(), part.size()));
+                        hasImpHashEntry = true;
                         out.symbols.append(sym);
                     }
                 }
             }
         }
     }
-    if (!impHashParts.isEmpty()) {
-        out.imphash = QString::fromLatin1(
-            QCryptographicHash::hash(impHashParts.join(',').toUtf8(), QCryptographicHash::Md5).toHex());
-    }
+    if (hasImpHashEntry && !importsTruncated)
+        out.imphash = QString::fromLatin1(impHash.result().toHex());
 
     // Export Directory Table (Directory 0)
     uint32_t expRva = 0, expSize = 0;
@@ -1180,14 +1341,22 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         uint32_t fnRva = 0;
                         if (ord < numFuncs)
                             r.u32(funcsOff + static_cast<uint64_t>(ord) * 4, &fnRva);
+                        const bool isForwarder = fnRva >= expRva && fnRva < static_cast<uint64_t>(expRva) + expSize;
                         BinarySymbol sym;
                         sym.kind = "Export";
-                        sym.type = "FUNC";
+                        sym.type = isForwarder ? "FORWARD" : "FUNC";
                         sym.rawName = r.cstring(nOff, 256);
                         sym.name = BinaryParser::demangleSymbol(sym.rawName);
-                        sym.address = fnRva != 0 ? (imageBase + fnRva) : 0;
-                        if (!sym.rawName.isEmpty())
+                        sym.address = (fnRva != 0 && !isForwarder) ? (imageBase + fnRva) : 0;
+                        if (!sym.rawName.isEmpty()) {
+                            const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
+                                                    + static_cast<uint64_t>(sym.name.size());
+                            if (symbolBudget == 0 || nameCost > nameByteBudget)
+                                break;
+                            --symbolBudget;
+                            nameByteBudget -= nameCost;
                             out.symbols.append(sym);
+                        }
                     }
                 }
             }
@@ -1214,7 +1383,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                 const uint64_t eOff = dbgOff + static_cast<uint64_t>(i) * 28;
                 uint32_t dbgType = 0, rawSz = 0, rawPtr = 0;
                 if (r.u32(eOff + 12, &dbgType) && r.u32(eOff + 16, &rawSz) && r.u32(eOff + 24, &rawPtr)) {
-                    if (dbgType == 20 && rawSz >= 4) {
+                    if (dbgType == 20 && rawSz >= 4 && rawPtr != 0) {
                         uint32_t exChars = 0;
                         if (r.u32(rawPtr, &exChars) && (exChars & 0x0001u))
                             peCetCompat = true;
@@ -1330,6 +1499,8 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
     uint64_t mainEntryOff = 0;
     bool hasMain = false;
 
+    constexpr uint32_t kMaxMachOSections = 4096;
+    QSet<QString> seenLibraries;
     const uint32_t maxCmds = std::min<uint32_t>(ncmds, 1024);
     for (uint32_t i = 0; i < maxCmds; ++i) {
         uint32_t cmd = 0, cmdsize = 0;
@@ -1364,8 +1535,13 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
             seg.memSize = vmsize;
             // A slice is a byte-for-byte copy of the thin image it was built
             // from, so its internal file offsets are relative to the slice.
-            seg.fileOffset = sliceOffset + fileoff;
-            seg.fileSize = filesize;
+            if (filesize > 0 && fileoff < sliceSize) {
+                seg.fileOffset = sliceOffset + fileoff;
+                seg.fileSize = std::min<uint64_t>(filesize, sliceSize - fileoff);
+            } else {
+                seg.fileOffset = 0;
+                seg.fileSize = 0;
+            }
             seg.readable = (initprot & 1) != 0;
             seg.writable = (initprot & 2) != 0;
             seg.executable = (initprot & 4) != 0;
@@ -1378,33 +1554,43 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
 
             uint64_t secCur = cur + segHeaderSize;
             const uint32_t maxSects = std::min<uint32_t>(nsects, 256);
-            for (uint32_t s = 0; s < maxSects && secCur + sectionSize <= cur + cmdsize; ++s) {
+            for (uint32_t s = 0; s < maxSects && secCur + sectionSize <= cur + cmdsize
+                                 && out.sections.size() < static_cast<qsizetype>(kMaxMachOSections); ++s) {
                 BinarySection sec;
                 sec.name = r.cstring(secCur, 16);
                 sec.type = r.cstring(secCur + 16, 16);
                 uint64_t sAddr = 0, sSize = 0;
-                uint32_t sOff = 0;
+                uint32_t sOff = 0, sFlags = 0;
                 if (is64) {
                     r.u64(secCur + 32, &sAddr);
                     r.u64(secCur + 40, &sSize);
                     r.u32(secCur + 48, &sOff);
+                    r.u32(secCur + 64, &sFlags);
                 } else {
                     // addr and size are 32 bits in `section`, so offset moves
                     // from +48 back to +40.
                     sAddr = u32Wide(secCur + 32);
                     sSize = u32Wide(secCur + 36);
                     r.u32(secCur + 40, &sOff);
+                    r.u32(secCur + 56, &sFlags);
                 }
                 sec.virtualAddress = sAddr;
                 sec.virtualSize = sSize;
-                sec.fileOffset = sliceOffset + sOff;
-                sec.fileSize = (sOff > 0) ? sSize : 0;
+                const uint8_t secType = static_cast<uint8_t>(sFlags & 0xffu);
+                const bool isZeroFill = (secType == 0x1u || secType == 0xcu || secType == 0x12u);
+                if (!isZeroFill && sOff > 0 && sOff < sliceSize) {
+                    sec.fileOffset = sliceOffset + sOff;
+                    sec.fileSize = std::min<uint64_t>(sSize, sliceSize - sOff);
+                } else {
+                    sec.fileOffset = 0;
+                    sec.fileSize = 0;
+                }
                 sec.readable = seg.readable;
                 sec.writable = seg.writable;
                 sec.executable = seg.executable;
-                // Checked slice-relative and then scored absolute: the reader
-                // proves sOff + fileSize is inside the slice, and the slice is
-                // inside the file, so the absolute range is too.
+                // Checked slice-relative and then scored absolute: the bounds
+                // above prove sOff + fileSize is inside the slice, and the
+                // slice is inside the file, so the absolute range is too.
                 if (sec.fileSize > 0 && r.inRange(sOff, sec.fileSize))
                     sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
                 out.sections.append(sec);
@@ -1412,10 +1598,13 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
             }
         } else if ((cmd == 0x0c || cmd == 0x80000018 || cmd == 0x8000001f) && cmdsize >= 24) { // LC_LOAD_DYLIB etc.
             uint32_t strOff = 0;
-            if (r.u32(cur + 8, &strOff) && strOff < cmdsize) {
-                const QString dylib = r.cstring(cur + strOff, cmdsize - strOff);
-                if (!dylib.isEmpty() && !out.neededLibraries.contains(dylib))
+            if (r.u32(cur + 8, &strOff) && strOff >= 24 && strOff < cmdsize) {
+                const QString dylib = r.cstring(cur + strOff,
+                                                std::min<uint64_t>(cmdsize - strOff, kMaxNameLength));
+                if (!dylib.isEmpty() && !seenLibraries.contains(dylib)) {
+                    seenLibraries.insert(dylib);
                     out.neededLibraries.append(dylib);
+                }
             }
         } else if (cmd == 0x80000028 && cmdsize >= 24) { // LC_MAIN
             r.u64(cur + 8, &mainEntryOff);
@@ -1674,6 +1863,8 @@ bool readUvarint(const uint8_t *p, uint64_t avail, uint64_t *value, uint64_t *us
     uint64_t v = 0;
     int shift = 0;
     for (uint64_t i = 0; i < avail && i < 10; ++i) {
+        if (i == 9 && p[i] > 1)
+            return false;
         v |= static_cast<uint64_t>(p[i] & 0x7f) << shift;
         if ((p[i] & 0x80) == 0) {
             *value = v;
@@ -1792,12 +1983,15 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
         // Candidates for the read-only data prefix scan below. BOLT renames
         // .rodata to .bolt.org.rodata (/usr/bin/mise), hence the substring
         // match rather than an exact one; .rdata is PE and __const/__cstring
-        // are Mach-O.
-        if (!sec.executable && sec.fileSize > 0
-            && (sec.name.contains(QLatin1String("rodata"))
-                || sec.name == QLatin1String(".rdata")
-                || sec.name == QLatin1String("__const")
-                || sec.name == QLatin1String("__cstring"))) {
+        // are Mach-O (which live in the R-X __TEXT segment, so sec.executable
+        // is true on them).
+        const bool isMachoRoData = (sec.name == QLatin1String("__const")
+                                    || sec.name == QLatin1String("__cstring"));
+        if (sec.fileSize > 0
+            && (isMachoRoData
+                || (!sec.executable
+                    && (sec.name.contains(QLatin1String("rodata"))
+                        || sec.name == QLatin1String(".rdata"))))) {
             dataWindows.append({sec.fileOffset, sec.fileSize});
         }
     }
@@ -2249,11 +2443,15 @@ QVector<double> BinaryParser::computeEntropyProfile(const uint8_t *data, size_t 
     QVector<double> profile;
     if (!data || size == 0 || buckets <= 0)
         return profile;
-    const int n = std::min<int>(buckets, static_cast<int>(size));
+    const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(buckets), size));
     profile.reserve(n);
+    const size_t un = static_cast<size_t>(n);
+    const size_t q = size / un;
+    const size_t rem = size % un;
     for (int i = 0; i < n; ++i) {
-        const size_t start = (size * static_cast<size_t>(i)) / static_cast<size_t>(n);
-        const size_t end = (size * static_cast<size_t>(i + 1)) / static_cast<size_t>(n);
+        const size_t ui = static_cast<size_t>(i);
+        const size_t start = q * ui + static_cast<size_t>((static_cast<uint64_t>(rem) * ui) / un);
+        const size_t end = q * (ui + 1) + static_cast<size_t>((static_cast<uint64_t>(rem) * (ui + 1)) / un);
         profile.append(shannonEntropy(data + start, end > start ? (end - start) : 1));
     }
     return profile;
@@ -2264,7 +2462,7 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
                                                       int minLength,
                                                       int maxStrings) {
     QVector<ExtractedString> result;
-    if (!data || size == 0 || minLength < 2)
+    if (!data || size == 0 || minLength < 2 || maxStrings <= 0)
         return result;
 
     auto isPrintable = [](uint8_t b) { return (b >= 0x20 && b <= 0x7e) || b == '\t'; };

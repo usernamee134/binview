@@ -9,6 +9,14 @@ ColumnLayout {
 
     property bool showSegments: false
 
+    Connections {
+        target: backend
+        function onBinaryChanged() {
+            if (backend.segments.length === 0)
+                root.showSegments = false
+        }
+    }
+
     // Sub-toolbar: Sections vs Segments toggle.
     Rectangle {
         Layout.fillWidth: true

@@ -30,6 +30,29 @@ QString formatFileSize(uint64_t bytes) {
     return QString("%1 GiB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
 }
 
+bool isHexDigit(QChar ch) {
+    const char16_t u = ch.unicode();
+    return (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+}
+
+bool parseHexAddress(const QString &expr, uint64_t *out) {
+    QString s = expr.trimmed();
+    if (s.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+        s = s.mid(2);
+    if (s.isEmpty())
+        return false;
+    for (QChar ch : s) {
+        if (!isHexDigit(ch))
+            return false;
+    }
+    bool ok = false;
+    const uint64_t val = static_cast<uint64_t>(s.toULongLong(&ok, 16));
+    if (!ok)
+        return false;
+    *out = val;
+    return true;
+}
+
 // Parse either a hex byte pattern with optional ?? wildcards ("7f 45 ?? 46")
 // or an ASCII string pattern (quoted "\"ELF\"" or any non-hex text).
 bool parseSearchPattern(const QString &query, QVector<int> *patternOut) {
@@ -62,7 +85,7 @@ bool parseSearchPattern(const QString &query, QVector<int> *patternOut) {
             continue;
         }
         QString clean = tok.startsWith("0x", Qt::CaseInsensitive) ? tok.mid(2) : tok;
-        if (clean.size() != 2) {
+        if (clean.size() != 2 || !isHexDigit(clean[0]) || !isHexDigit(clean[1])) {
             allHexTokens = false;
             break;
         }
@@ -108,14 +131,18 @@ void HexModel::setDataSource(const uint8_t *data, size_t size, const ParsedBinar
 }
 
 void HexModel::setHighlightOffset(uint64_t offset) {
-    const int nextRow = (m_size > 0 && offset < m_size) ? static_cast<int>(offset / kBytesPerRow) : -1;
+    const int rows = rowCount();
+    const uint64_t row = offset / kBytesPerRow;
+    const int nextRow = (m_size > 0 && offset < m_size && row < static_cast<uint64_t>(rows))
+                            ? static_cast<int>(row)
+                            : -1;
     if (nextRow == m_highlightRow)
         return;
     const int prevRow = m_highlightRow;
     m_highlightRow = nextRow;
-    if (prevRow >= 0 && prevRow < rowCount())
+    if (prevRow >= 0 && prevRow < rows)
         emit dataChanged(index(prevRow), index(prevRow), {HighlightedRole});
-    if (nextRow >= 0 && nextRow < rowCount())
+    if (nextRow >= 0 && nextRow < rows)
         emit dataChanged(index(nextRow), index(nextRow), {HighlightedRole});
     emit highlightChanged();
 }
@@ -123,7 +150,7 @@ void HexModel::setHighlightOffset(uint64_t offset) {
 int HexModel::rowCount(const QModelIndex &parent) const {
     if (parent.isValid() || !m_data || m_size == 0)
         return 0;
-    const uint64_t rows = (m_size + kBytesPerRow - 1) / kBytesPerRow;
+    const uint64_t rows = (static_cast<uint64_t>(m_size) - 1) / kBytesPerRow + 1;
     return static_cast<int>(std::min<uint64_t>(rows, 20000000ULL));
 }
 
@@ -248,6 +275,7 @@ const uint8_t *Backend::rawData() const {
 }
 
 void Backend::unmapFile() {
+    m_reloadDebounce.stop();
     m_hexModel.setDataSource(nullptr, 0, nullptr);
     if (m_mapped && m_file.isOpen()) {
         m_file.unmap(m_mapped);
@@ -272,16 +300,46 @@ bool Backend::openFile(const QString &path) {
         return false;
     }
 
+    const QString absPath = info.absoluteFilePath();
+    if (absPath != m_parsed.filePath) {
+        QFile probe(absPath);
+        if (!probe.open(QIODevice::ReadOnly)) {
+            setError(tr("Could not open %1: %2").arg(info.fileName(), probe.errorString()));
+            return false;
+        }
+        if (probe.size() <= 0) {
+            setError(tr("File is empty: %1").arg(info.fileName()));
+            return false;
+        }
+    }
+
+    // Keeps the path and the watch: a linker truncates its output before it
+    // writes it, and the reload that follows must still find the file.
+    auto clearLoadedState = [this, &absPath]() {
+        m_parsed = ParsedBinary{};
+        m_parsed.filePath = absPath;
+        m_filteredSymbols.clear();
+        m_filteredStrings.clear();
+        if (!m_watcher.files().contains(absPath))
+            m_watcher.addPath(absPath);
+        emit symbolsFilterChanged();
+        emit stringsFilterChanged();
+        emit binaryChanged();
+    };
+
     unmapFile();
-    m_file.setFileName(info.absoluteFilePath());
+    m_file.setFileName(absPath);
     if (!m_file.open(QIODevice::ReadOnly)) {
-        setError(tr("Could not open %1: %2").arg(info.fileName(), m_file.errorString()));
+        const QString errStr = m_file.errorString();
+        clearLoadedState();
+        setError(tr("Could not open %1: %2").arg(info.fileName(), errStr));
         return false;
     }
 
     const qint64 sz = m_file.size();
     if (sz <= 0) {
         unmapFile();
+        clearLoadedState();
         setError(tr("File is empty: %1").arg(info.fileName()));
         return false;
     }
@@ -293,11 +351,17 @@ bool Backend::openFile(const QString &path) {
         m_mappedSize = static_cast<size_t>(sz);
     } else {
         m_fallbackBuffer = m_file.readAll();
+        if (m_fallbackBuffer.isEmpty()) {
+            unmapFile();
+            clearLoadedState();
+            setError(tr("File is empty: %1").arg(info.fileName()));
+            return false;
+        }
         ptr = reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
         m_mappedSize = static_cast<size_t>(m_fallbackBuffer.size());
     }
 
-    m_parsed = BinaryParser::parseMemory(ptr, m_mappedSize, info.absoluteFilePath(), m_minStringLength);
+    m_parsed = BinaryParser::parseMemory(ptr, m_mappedSize, absPath, m_minStringLength);
     if (!m_parsed.valid) {
         setError(m_parsed.error);
     } else {
@@ -307,11 +371,11 @@ bool Backend::openFile(const QString &path) {
     m_hexModel.setDataSource(ptr, m_mappedSize, &m_parsed);
     rebuildFilteredSymbols();
     rebuildFilteredStrings();
-    recordRecentFile(info.absoluteFilePath());
+    recordRecentFile(absPath);
 
     if (!m_watcher.files().isEmpty())
         m_watcher.removePaths(m_watcher.files());
-    m_watcher.addPath(info.absoluteFilePath());
+    m_watcher.addPath(absPath);
 
     emit binaryChanged();
     return m_parsed.valid;
@@ -349,9 +413,22 @@ void Backend::setActiveTab(int tab) {
 void Backend::jumpToOffset(qulonglong offset) {
     if (m_mappedSize == 0)
         return;
-    const uint64_t clamped = std::min<uint64_t>(offset, m_mappedSize - 1);
-    m_hexModel.setHighlightOffset(clamped);
-    m_hexJumpRow = static_cast<int>(clamped / kBytesPerRow);
+    if (offset >= m_mappedSize) {
+        setError(tr("Offset %1 is outside file size.").arg(formatHex64(offset)));
+        return;
+    }
+    const int rows = m_hexModel.rowCount();
+    if (rows <= 0)
+        return;
+    const uint64_t row = offset / kBytesPerRow;
+    if (row >= static_cast<uint64_t>(rows)) {
+        m_hexModel.setHighlightOffset(offset);
+        setActiveTab(4);
+        setError(tr("Offset %1 exceeds the hex view row limit.").arg(formatHex64(offset)));
+        return;
+    }
+    m_hexModel.setHighlightOffset(offset);
+    m_hexJumpRow = static_cast<int>(row);
     setActiveTab(4);
     emit hexJumpRequested(m_hexJumpRow);
 }
@@ -359,32 +436,27 @@ void Backend::jumpToOffset(qulonglong offset) {
 bool Backend::jumpToAddress(const QString &expr) {
     if (m_mappedSize == 0)
         return false;
-    QString s = expr.trimmed();
+    const QString s = expr.trimmed();
     if (s.isEmpty())
         return false;
 
-    bool ok = false;
     uint64_t value = 0;
-    if (s.startsWith("0x", Qt::CaseInsensitive))
-        value = s.mid(2).toULongLong(&ok, 16);
-    else
-        value = s.toULongLong(&ok, 16);
-    if (!ok)
-        value = s.toULongLong(&ok, 10);
-    if (!ok) {
+    if (!parseHexAddress(s, &value)) {
         setError(tr("Invalid offset or virtual address: %1").arg(expr));
         return false;
     }
 
     uint64_t fileOff = 0;
-    if (m_parsed.vaToOffset(value, &fileOff)) {
+    if (m_parsed.vaToOffset(value, &fileOff) && fileOff < m_mappedSize) {
         jumpToOffset(fileOff);
-        setStatus(tr("Jumped to VA %1 (offset %2)").arg(formatHex64(value), formatHex64(fileOff)));
+        if (fileOff / kBytesPerRow < static_cast<uint64_t>(m_hexModel.rowCount()))
+            setStatus(tr("Jumped to VA %1 (offset %2)").arg(formatHex64(value), formatHex64(fileOff)));
         return true;
     }
     if (value < m_mappedSize) {
         jumpToOffset(value);
-        setStatus(tr("Jumped to file offset %1").arg(formatHex64(value)));
+        if (value / kBytesPerRow < static_cast<uint64_t>(m_hexModel.rowCount()))
+            setStatus(tr("Jumped to file offset %1").arg(formatHex64(value)));
         return true;
     }
     setError(tr("Address %1 is outside mapped sections and file size.").arg(formatHex64(value)));
@@ -412,7 +484,11 @@ bool Backend::searchHex(const QString &query, bool backwards) {
     const bool sameQuery = m_hasSearchMatch && (query.trimmed() == m_lastSearchQuery);
 
     if (!backwards) {
-        startPos = sameQuery ? std::min(static_cast<size_t>(m_lastSearchOffset) + 1, maxStart) : 0;
+        startPos = sameQuery
+                       ? (m_lastSearchOffset < maxStart
+                              ? static_cast<size_t>(m_lastSearchOffset) + 1
+                              : maxStart + 1)
+                       : 0;
         for (size_t i = startPos; i <= maxStart; ++i) {
             if (matchAt(ptr, i, pattern)) {
                 m_hasSearchMatch = true;
@@ -707,7 +783,10 @@ QVariantMap Backend::summary() const {
     m.insert("compileTime", m_parsed.compileTime);
     m.insert("imphash", m_parsed.imphash);
     m.insert("toolchain", m_parsed.toolchain);
-    m.insert("stripped", m_parsed.stripped);
+    if (m_parsed.valid && m_parsed.format.startsWith(QLatin1String("ELF")))
+        m.insert("stripped", m_parsed.stripped);
+    else
+        m.insert("stripped", QVariant());
     m.insert("overallEntropy", m_parsed.overallEntropy);
     m.insert("neededLibraries", m_parsed.neededLibraries);
     m.insert("sectionCount", m_parsed.sections.size());

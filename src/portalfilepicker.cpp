@@ -30,21 +30,48 @@ void PortalFilePicker::openFile(const QString &title) {
         return;
     }
 
-    const QDBusReply<QDBusObjectPath> reply = portal.call("OpenFile", QString(), title, options);
-    if (!reply.isValid()) {
-        emit failed(tr("Could not open file chooser: %1").arg(reply.error().message()));
-        return;
-    }
-
     if (!m_activeRequestPath.isEmpty()) {
         bus.disconnect("org.freedesktop.portal.Desktop", m_activeRequestPath,
                        "org.freedesktop.portal.Request", "Response",
                        this, SLOT(onPortalResponse(uint,QVariantMap)));
+        m_activeRequestPath.clear();
     }
-    m_activeRequestPath = reply.value().path();
-    bus.connect("org.freedesktop.portal.Desktop", m_activeRequestPath,
-                "org.freedesktop.portal.Request", "Response",
-                this, SLOT(onPortalResponse(uint,QVariantMap)));
+
+    QString sender = bus.baseService();
+    if (sender.startsWith(':'))
+        sender.remove(0, 1);
+    sender.replace('.', '_');
+    if (!sender.isEmpty()) {
+        m_activeRequestPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, token);
+        bus.connect("org.freedesktop.portal.Desktop", m_activeRequestPath,
+                    "org.freedesktop.portal.Request", "Response",
+                    this, SLOT(onPortalResponse(uint,QVariantMap)));
+    }
+
+    const QDBusReply<QDBusObjectPath> reply = portal.call("OpenFile", QString(), title, options);
+    if (!reply.isValid()) {
+        if (!m_activeRequestPath.isEmpty()) {
+            bus.disconnect("org.freedesktop.portal.Desktop", m_activeRequestPath,
+                           "org.freedesktop.portal.Request", "Response",
+                           this, SLOT(onPortalResponse(uint,QVariantMap)));
+            m_activeRequestPath.clear();
+        }
+        emit failed(tr("Could not open file chooser: %1").arg(reply.error().message()));
+        return;
+    }
+
+    const QString actualPath = reply.value().path();
+    if (actualPath != m_activeRequestPath) {
+        if (!m_activeRequestPath.isEmpty()) {
+            bus.disconnect("org.freedesktop.portal.Desktop", m_activeRequestPath,
+                           "org.freedesktop.portal.Request", "Response",
+                           this, SLOT(onPortalResponse(uint,QVariantMap)));
+        }
+        m_activeRequestPath = actualPath;
+        bus.connect("org.freedesktop.portal.Desktop", m_activeRequestPath,
+                    "org.freedesktop.portal.Request", "Response",
+                    this, SLOT(onPortalResponse(uint,QVariantMap)));
+    }
 }
 
 void PortalFilePicker::onPortalResponse(uint response, const QVariantMap &results) {

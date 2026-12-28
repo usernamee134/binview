@@ -75,8 +75,7 @@ ScrollView {
                                 { k: qsTr("Entry Point"), v: root.info.entryPointHex || "0x0", mono: true },
                                 { k: qsTr("Image Base"), v: root.info.imageBaseHex || "0x0", mono: true },
                                 { k: qsTr("File Size"), v: (root.info.fileSizeHuman || "") + " (" + (root.info.fileSize || 0) + " B)" },
-                                { k: qsTr("Overall Entropy"), v: Number(root.info.overallEntropy || 0).toFixed(2) + " / 8.00", mono: true },
-                                { k: qsTr("Stripped"), v: root.info.stripped ? qsTr("Yes") : qsTr("No") }
+                                { k: qsTr("Overall Entropy"), v: Number(root.info.overallEntropy || 0).toFixed(2) + " / 8.00", mono: true }
                             ]
                             delegate: RowLayout {
                                 required property var modelData
@@ -100,6 +99,14 @@ ScrollView {
                                 }
                             }
                         }
+                    }
+
+                    RowLayout {
+                        visible: root.info.stripped !== undefined && root.info.stripped !== null
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { Layout.preferredWidth: 120; text: qsTr("Stripped"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { Layout.fillWidth: true; text: root.info.stripped ? qsTr("Yes") : qsTr("No"); font.pixelSize: 12; color: "#e6e6f0" }
                     }
 
                     RowLayout {
