@@ -1749,6 +1749,18 @@ private slots:
         }
     }
 
+    // The stock Material field is taller than the toolbars and gets cut off.
+    void toolbarsUseTheCompactField() {
+        const QString srcDir = QFINDTESTDATA("../src");
+        QVERIFY(!srcDir.isEmpty());
+        static const QRegularExpression stock(R"(\bTextField \{)");
+        for (const QString &name : QDir(srcDir).entryList({"*Pane.qml"})) {
+            QFile f(srcDir + "/" + name);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QVERIFY2(!stock.match(QString::fromUtf8(f.readAll())).hasMatch(), qPrintable(name));
+        }
+    }
+
     void qmlNetworkRequestsNeverLeaveTheProcess() {
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));

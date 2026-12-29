@@ -71,13 +71,12 @@ ColumnLayout {
                 onClicked: backend.disassembleBack()
             }
 
-            TextField {
+            CompactField {
                 id: addressField
                 Layout.preferredWidth: 240
-                placeholderText: qsTr("Function name or address")
+                hint: qsTr("Function name or address")
                 font.family: "monospace"
                 font.pixelSize: 12
-                Material.roundedScale: theme.radius
                 onAccepted: backend.disassemble(text)
             }
 

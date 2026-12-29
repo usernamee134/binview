@@ -19,11 +19,10 @@ ColumnLayout {
             anchors.rightMargin: 16
             spacing: 8
 
-            TextField {
+            CompactField {
                 Layout.fillWidth: true
-                placeholderText: qsTr("Filter strings or sections...")
+                hint: qsTr("Filter strings or sections...")
                 text: backend.stringFilter
-                Material.roundedScale: theme.radius
                 onTextChanged: backend.stringFilter = text
             }
 
@@ -68,6 +67,8 @@ ColumnLayout {
                     property bool active: backend.minStringLength === modelData
                     text: String(modelData)
                     implicitWidth: 34
+                    leftPadding: 0
+                    rightPadding: 0
                     implicitHeight: 30
                     Material.roundedScale: Math.min(4, theme.radius)
                     background: Rectangle {

@@ -601,7 +601,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.7.0");
+    app.setApplicationVersion("0.7.1");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -933,7 +933,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.7.0");
+    app.setApplicationVersion("0.7.1");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));

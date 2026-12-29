@@ -47,13 +47,12 @@ ColumnLayout {
             anchors.rightMargin: 16
             spacing: 8
 
-            TextField {
+            CompactField {
                 id: gotoField
                 Layout.preferredWidth: 190
-                placeholderText: qsTr("Go to offset / VA")
+                hint: qsTr("Go to offset / VA")
                 font.family: "monospace"
                 font.pixelSize: 12
-                Material.roundedScale: theme.radius
                 onAccepted: backend.jumpToAddress(text)
             }
 
@@ -83,19 +82,20 @@ ColumnLayout {
 
             Rectangle { width: 1; height: 22; color: "#2a2a36" }
 
-            TextField {
+            CompactField {
                 id: searchField
-                Layout.preferredWidth: 210
-                placeholderText: qsTr("Find hex (7f 45 ??) or text")
+                Layout.preferredWidth: 240
+                hint: qsTr("Find hex (7f 45 ??) or text")
                 font.family: "monospace"
                 font.pixelSize: 12
-                Material.roundedScale: theme.radius
                 onAccepted: backend.searchHex(text, false)
             }
 
             Button {
                 text: "↑"
                 implicitWidth: 30
+                leftPadding: 0
+                rightPadding: 0
                 implicitHeight: 32
                 Material.roundedScale: Math.min(4, theme.radius)
                 background: Rectangle {
@@ -118,6 +118,8 @@ ColumnLayout {
             Button {
                 text: "↓"
                 implicitWidth: 30
+                leftPadding: 0
+                rightPadding: 0
                 implicitHeight: 32
                 Material.roundedScale: Math.min(4, theme.radius)
                 background: Rectangle {

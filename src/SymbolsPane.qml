@@ -19,11 +19,10 @@ ColumnLayout {
             anchors.rightMargin: 16
             spacing: 8
 
-            TextField {
+            CompactField {
                 Layout.fillWidth: true
-                placeholderText: qsTr("Filter symbols, libraries, sections...")
+                hint: qsTr("Filter symbols, libraries, sections...")
                 text: backend.symbolFilter
-                Material.roundedScale: theme.radius
                 onTextChanged: backend.symbolFilter = text
             }
 

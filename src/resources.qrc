@@ -6,6 +6,7 @@
         <file alias="SymbolsPane.qml">SymbolsPane.qml</file>
         <file alias="StringsPane.qml">StringsPane.qml</file>
         <file alias="HexPane.qml">HexPane.qml</file>
+        <file alias="CompactField.qml">CompactField.qml</file>
         <file alias="DisasmPane.qml">DisasmPane.qml</file>
         <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
