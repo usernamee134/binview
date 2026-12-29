@@ -789,6 +789,90 @@ struct Elf64Builder {
     }
 };
 
+// ELF64 shared object without section headers, as sstrip leaves it: puts and
+// __stack_chk_fail imported, exported_fn defined. Which of the tables that
+// reveal the symbol count are present is up to the caller.
+struct SectionlessOptions {
+    bool gnuHash = true;
+    bool gnuHashStub = false;       // what GNU ld writes when nothing is exported
+    bool sysvHash = false;
+    uint32_t sysvChains = 4;
+    bool relocations = false;
+    uint32_t relocatedSymbol = 2;
+    bool unterminatedChain = false;
+};
+
+inline QByteArray buildSectionlessElf64(const SectionlessOptions &opt = {}) {
+    constexpr uint64_t base = 0x400000;
+    constexpr int dyn = 0x100, sym = 0x200, str = 0x280, gnu = 0x300, sysv = 0x340, rela = 0x380;
+    QByteArray e(0x400, '\0');
+    std::memcpy(e.data(), "\x7f""ELF", 4);
+    e[4] = 2;
+    e[5] = 1;
+    e[6] = 1;
+    putU16(e, 16, 3);    // ET_DYN
+    putU16(e, 18, 0x3e); // EM_X86_64
+    putU64(e, 32, 0x40); // e_phoff
+    putU16(e, 54, 56);
+    putU16(e, 56, 2);
+
+    putU32(e, 0x40, 1); // PT_LOAD
+    putU32(e, 0x44, 5);
+    putU64(e, 0x50, base);
+    putU64(e, 0x60, static_cast<uint64_t>(e.size()));
+    putU64(e, 0x68, static_cast<uint64_t>(e.size()));
+    putU32(e, 0x78, 2); // PT_DYNAMIC
+    putU32(e, 0x7c, 6);
+    putU64(e, 0x80, dyn);
+    putU64(e, 0x88, base + dyn);
+    putU64(e, 0x98, 0x100);
+    putU64(e, 0xa0, 0x100);
+
+    int entry = dyn;
+    auto addDynamic = [&](uint64_t tag, uint64_t value) {
+        putU64(e, entry, tag);
+        putU64(e, entry + 8, value);
+        entry += 16;
+    };
+    const QByteArray names("\0puts\0__stack_chk_fail\0exported_fn\0", 35);
+    std::memcpy(e.data() + str, names.constData(), static_cast<size_t>(names.size()));
+    addDynamic(5, base + str);
+    addDynamic(10, static_cast<uint64_t>(names.size()));
+    addDynamic(6, base + sym);
+
+    const uint32_t nameOffsets[] = {1, 6, 23};
+    for (int i = 0; i < 3; ++i) {
+        const int at = sym + (i + 1) * 24;
+        putU32(e, at, nameOffsets[i]);
+        e[at + 4] = 0x12; // GLOBAL | FUNC
+        if (i == 2) {
+            putU16(e, at + 6, 7);
+            putU64(e, at + 8, base + 0x10);
+        }
+    }
+
+    if (opt.gnuHash) {
+        addDynamic(0x6ffffef5, base + gnu);
+        putU32(e, gnu, 1);                           // nbuckets
+        putU32(e, gnu + 4, opt.gnuHashStub ? 1 : 3); // first hashed symbol
+        putU32(e, gnu + 8, 1);                       // bloom words
+        putU32(e, gnu + 24, opt.gnuHashStub ? 0 : 3);
+        putU32(e, gnu + 28, opt.unterminatedChain ? 0x1234 : 0x1235);
+    }
+    if (opt.sysvHash) {
+        addDynamic(4, base + sysv);
+        putU32(e, sysv, 1);
+        putU32(e, sysv + 4, opt.sysvChains);
+    }
+    if (opt.relocations) {
+        addDynamic(23, base + rela);
+        addDynamic(2, 24);
+        addDynamic(20, 7);
+        putU64(e, rela + 8, (static_cast<uint64_t>(opt.relocatedSymbol) << 32) | 7);
+    }
+    return e;
+}
+
 // Go's buildinfo blob: the 14-byte magic, ptrSize, the inline-strings flag,
 // sixteen bytes the pre-1.18 encoding used for pointers, then the version and
 // the module info as uvarint-prefixed strings. /usr/bin/go on this machine has

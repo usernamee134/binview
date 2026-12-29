@@ -78,6 +78,16 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-elf64-xindex.so"),
                       synth::buildExtendedNumberingElf64(ext));
 
+    // Section headers gone, symbols reachable only through the dynamic segment.
+    synth::SectionlessOptions sectionless;
+    bad += !writeSeed(dir, QStringLiteral("synth-elf64-nosections.so"),
+                      synth::buildSectionlessElf64(sectionless));
+    sectionless.gnuHash = false;
+    sectionless.sysvHash = true;
+    sectionless.relocations = true;
+    bad += !writeSeed(dir, QStringLiteral("synth-elf64-nosections-sysv.so"),
+                      synth::buildSectionlessElf64(sectionless));
+
     // Two seeds whose result is deliberately not counted. The hostile fat
     // header has to be refused outright, so it can never satisfy writeSeed, and
     // the class file has to come back as raw bytes rather than as a universal

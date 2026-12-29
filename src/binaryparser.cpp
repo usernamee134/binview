@@ -430,6 +430,115 @@ constexpr uint16_t kShnXindex = 0xffff;
 constexpr uint16_t kPnXnum = 0xffff;
 constexpr uint32_t kShtSymtabShndx = 18;
 
+constexpr uint64_t kDtPltrelsz = 2;
+constexpr uint64_t kDtHash = 4;
+constexpr uint64_t kDtStrtab = 5;
+constexpr uint64_t kDtSymtab = 6;
+constexpr uint64_t kDtRela = 7;
+constexpr uint64_t kDtRelasz = 8;
+constexpr uint64_t kDtStrsz = 10;
+constexpr uint64_t kDtRel = 17;
+constexpr uint64_t kDtRelsz = 18;
+constexpr uint64_t kDtPltrel = 20;
+constexpr uint64_t kDtJmprel = 23;
+constexpr uint64_t kDtGnuHash = 0x6ffffef5;
+constexpr uint64_t kDtMipsSymtabno = 0x70000011;
+
+// Number of symbols a DT_GNU_HASH table accounts for, 0 if it is malformed. The
+// table has no count: the last symbol is at the end of the chain that starts at
+// the highest bucket.
+uint64_t countGnuHashSymbols(const ByteReader &r, uint64_t offset, uint64_t avail, bool is64) {
+    uint32_t nbuckets = 0, symOffset = 0, bloomWords = 0;
+    if (avail < 16 || !r.u32(offset, &nbuckets) || !r.u32(offset + 4, &symOffset)
+        || !r.u32(offset + 8, &bloomWords))
+        return 0;
+    const uint64_t buckets = 16 + static_cast<uint64_t>(bloomWords) * (is64 ? 8 : 4);
+    const uint64_t chains = buckets + static_cast<uint64_t>(nbuckets) * 4;
+    if (chains > avail)
+        return 0;
+    uint32_t last = 0;
+    for (uint64_t i = 0; i < nbuckets; ++i) {
+        uint32_t bucket = 0;
+        r.u32(offset + buckets + i * 4, &bucket);
+        last = std::max(last, bucket);
+    }
+    if (last < symOffset || last == 0)
+        return symOffset; // every bucket is empty
+    for (uint64_t index = last;; ++index) {
+        const uint64_t at = chains + (index - symOffset) * 4;
+        uint32_t hash = 0;
+        if (at > avail - 4 || !r.u32(offset + at, &hash))
+            return 0;
+        if (hash & 1)
+            return index + 1;
+    }
+}
+
+// Nothing in the dynamic section states the size of DT_SYMTAB, so it has to be
+// derived. `fits` is how many symbols the segment has room for; an index past
+// that is damage and must not stretch the result.
+template <typename Locate>
+uint64_t countDynamicSymbols(const ByteReader &r, bool is64, uint16_t machine,
+                             const QHash<uint64_t, uint64_t> &dyn, uint64_t fits, Locate locate) {
+    constexpr uint16_t kEmMips = 8;
+    if (machine == kEmMips && dyn.contains(kDtMipsSymtabno))
+        return dyn.value(kDtMipsSymtabno);
+
+    uint64_t count = 0, offset = 0, avail = 0;
+    if (dyn.contains(kDtGnuHash) && locate(dyn.value(kDtGnuHash), &offset, &avail))
+        count = countGnuHashSymbols(r, offset, avail, is64);
+    if (count == 0 && dyn.contains(kDtHash) && locate(dyn.value(kDtHash), &offset, &avail)) {
+        // DT_HASH has one chain entry per symbol. Its words are 32 bits wide
+        // everywhere but on 64-bit s390 and Alpha.
+        const bool wide = is64 && (machine == 22 || machine == 0x9026);
+        uint64_t nbucket = 0, nchain = 0;
+        if (wide) {
+            r.u64(offset, &nbucket);
+            r.u64(offset + 8, &nchain);
+        } else {
+            uint32_t b = 0, c = 0;
+            r.u32(offset, &b);
+            r.u32(offset + 4, &c);
+            nbucket = b;
+            nchain = c;
+        }
+        const uint64_t words = avail / (wide ? 8 : 4);
+        if (words >= 2 && nbucket <= words - 2 && nchain <= words - 2 - nbucket)
+            count = nchain;
+    }
+    if (count > fits)
+        count = 0;
+
+    // DT_GNU_HASH covers defined symbols only, and for a file that defines none
+    // GNU ld writes a stub claiming a single entry. The imports of an ordinary
+    // executable then show up only in the relocations that refer to them.
+    auto scanRelocations = [&](uint64_t addrTag, uint64_t sizeTag, bool rela) {
+        const uint64_t declared = dyn.value(sizeTag, 0);
+        if (declared == 0 || !dyn.contains(addrTag) || !locate(dyn.value(addrTag), &offset, &avail))
+            return;
+        const uint64_t word = is64 ? 8 : 4;
+        const uint64_t entry = word * (rela ? 3 : 2);
+        const uint64_t entries = std::min(declared, avail) / entry;
+        for (uint64_t i = 0; i < entries; ++i) {
+            uint64_t symbol = 0;
+            if (is64) {
+                r.u64(offset + i * entry + word, &symbol);
+                symbol >>= 32;
+            } else {
+                uint32_t info = 0;
+                r.u32(offset + i * entry + word, &info);
+                symbol = info >> 8;
+            }
+            if (symbol < fits)
+                count = std::max(count, symbol + 1);
+        }
+    };
+    scanRelocations(kDtRela, kDtRelasz, true);
+    scanRelocations(kDtRel, kDtRelsz, false);
+    scanRelocations(kDtJmprel, kDtPltrelsz, dyn.value(kDtPltrel, 0) == kDtRela);
+    return count;
+}
+
 void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (size < 16) {
         out.error = "Truncated ELF header";
@@ -771,6 +880,35 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     // DT_NEEDED can repeat up to the 4096-entry cap, and QStringList::contains
     // compares every string it already holds, so the dedup was itself O(n^2).
     QSet<QString> seenLibraries;
+    QHash<uint64_t, uint64_t> dynValues;
+
+    // Finds the file bytes behind an address the way the loader would, through
+    // PT_LOAD. availOut is what is left of that segment in the file.
+    auto locateAddress = [&](uint64_t va, uint64_t *offsetOut, uint64_t *availOut) {
+        for (const auto &seg : out.segments) {
+            if (seg.type != QLatin1String("PT_LOAD") || va < seg.virtualAddress)
+                continue;
+            const uint64_t delta = va - seg.virtualAddress;
+            if (delta >= seg.fileSize || seg.fileOffset > r.size() || delta >= r.size() - seg.fileOffset)
+                continue;
+            *offsetOut = seg.fileOffset + delta;
+            *availOut = std::min<uint64_t>(seg.fileSize - delta, r.size() - *offsetOut);
+            return true;
+        }
+        return false;
+    };
+    // The same for a table whose address and byte size are two dynamic entries.
+    auto locateDynamicTable = [&](uint64_t addrTag, uint64_t sizeTag, uint64_t *offsetOut, uint64_t *sizeOut) {
+        const auto addr = dynValues.constFind(addrTag);
+        const uint64_t declared = dynValues.value(sizeTag, 0);
+        uint64_t offset = 0, avail = 0;
+        if (addr == dynValues.constEnd() || declared == 0 || !locateAddress(*addr, &offset, &avail))
+            return false;
+        *offsetOut = offset;
+        *sizeOut = std::min(declared, avail);
+        return true;
+    };
+
     if (dynSize > 0 && r.inRange(dynOffset, dynSize)) {
         const uint64_t entrySize = is64 ? 16 : 8;
         const uint64_t count = std::min<uint64_t>(dynSize / entrySize, 4096);
@@ -788,39 +926,18 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             }
         };
 
-        // Section headers are optional for linked ELF images: fall back to
-        // DT_STRTAB + DT_STRSZ translated through PT_LOAD when no .dynstr
-        // section header was resolved.
-        if (dynstrSize == 0 || dynstrOffset >= r.size()) {
-            bool hasDtStrtab = false;
-            uint64_t dtStrtab = 0, dtStrsz = 0;
-            for (uint64_t i = 0; i < count; ++i) {
-                uint64_t tag = 0, val = 0;
-                readDyn(i, &tag, &val);
-                if (tag == 0)
-                    break;
-                if (tag == 5) { // DT_STRTAB
-                    dtStrtab = val;
-                    hasDtStrtab = true;
-                } else if (tag == 10) { // DT_STRSZ
-                    dtStrsz = val;
-                }
-            }
-            if (hasDtStrtab && dtStrsz > 0) {
-                for (const auto &seg : out.segments) {
-                    if (seg.type != QLatin1String("PT_LOAD") || seg.fileSize == 0)
-                        continue;
-                    if (dtStrtab >= seg.virtualAddress && dtStrtab - seg.virtualAddress < seg.fileSize) {
-                        const uint64_t delta = dtStrtab - seg.virtualAddress;
-                        if (seg.fileOffset <= r.size() && delta < r.size() - seg.fileOffset) {
-                            dynstrOffset = seg.fileOffset + delta;
-                            dynstrSize = std::min<uint64_t>(dtStrsz, seg.fileSize - delta);
-                            break;
-                        }
-                    }
-                }
-            }
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t tag = 0, val = 0;
+            readDyn(i, &tag, &val);
+            if (tag == 0)
+                break;
+            dynValues.insert(tag, val); // as in ld.so, the last one counts
         }
+
+        // Section headers are optional for linked ELF images: fall back to
+        // DT_STRTAB + DT_STRSZ when no .dynstr section header was resolved.
+        if (dynstrSize == 0 || dynstrOffset >= r.size())
+            locateDynamicTable(kDtStrtab, kDtStrsz, &dynstrOffset, &dynstrSize);
 
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t tag = 0, val = 0;
@@ -877,38 +994,19 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             shndxTableFor.insert(rawSections[i].link, i);
     }
 
-    for (int sIdx = 0; sIdx < rawSections.size(); ++sIdx) {
-        if (symbolBudget == 0 || nameByteBudget == 0)
-            break;
-        const auto &sh = rawSections[sIdx];
-        if (sh.type != 2 && sh.type != 11)
-            continue;
-        if (sh.link == kShnUndef || sh.link >= shnum)
-            continue;
-        RawShdr strSec;
-        if (!readShdr(sh.link, &strSec) || strSec.type == 0 || strSec.type == 8)
-            continue;
-        const uint64_t entSize = sh.entsize > 0 ? sh.entsize : (is64 ? 24 : 16);
-        if (entSize < (is64 ? 24 : 16) || !r.inRange(sh.offset, sh.size))
-            continue;
-        const uint64_t count = std::min<uint64_t>(sh.size / entSize, symbolBudget);
+    struct SymbolTable {
+        uint64_t offset = 0, count = 0, entSize = 0;
+        uint64_t strOffset = 0, strSize = 0;
+        uint64_t shndxOffset = 0, shndxCount = 0;
+        bool isDyn = false;
+    };
+    auto readSymbols = [&](const SymbolTable &table) {
+        const uint64_t count = std::min(table.count, symbolBudget);
         symbolBudget -= count;
-        const bool isDyn = (sh.type == 11);
         if (count > 0)
             sawSymbolTable = true;
-
-        uint64_t shndxOffset = 0, shndxCount = 0;
-        const auto shndxIt = shndxTableFor.constFind(static_cast<uint32_t>(sIdx));
-        if (shndxIt != shndxTableFor.constEnd()) {
-            const auto &shndxSec = rawSections[*shndxIt];
-            if (r.inRange(shndxSec.offset, shndxSec.size)) {
-                shndxOffset = shndxSec.offset;
-                shndxCount = shndxSec.size / 4;
-            }
-        }
-
         for (uint64_t i = 0; i < count; ++i) {
-            const uint64_t off = sh.offset + i * entSize;
+            const uint64_t off = table.offset + i * table.entSize;
             uint32_t stName = 0;
             uint8_t stInfo = 0;
             uint16_t stShndx = 0;
@@ -932,11 +1030,11 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
             if (stName == 0)
                 continue;
-            QString rawName = readTableString(strSec.offset, strSec.size, stName);
+            QString rawName = readTableString(table.strOffset, table.strSize, stName);
             // GNU ld writes puts@GLIBC_2.2.5 into .symtab where .dynsym has a
             // plain puts. Left on, the version hides duplicates and stops the
             // demangler. A leading '?' is an MSVC name, whose '@' is its own.
-            if (!isDyn && !rawName.startsWith(QChar('?'))) {
+            if (!table.isDyn && !rawName.startsWith(QChar('?'))) {
                 const qsizetype at = rawName.indexOf(QChar('@'));
                 if (at > 0)
                     rawName.truncate(at);
@@ -955,7 +1053,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             bool secIndexKnown = true;
             if (stShndx == kShnXindex) {
                 uint32_t extended = 0;
-                if (i < shndxCount && r.u32(shndxOffset + i * 4, &extended))
+                if (i < table.shndxCount && r.u32(table.shndxOffset + i * 4, &extended))
                     secIndex = extended;
                 else
                     secIndexKnown = false;
@@ -965,7 +1063,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             if (rawName == "__stack_chk_fail" || rawName == "__stack_chk_guard"
                 || rawName == "__stack_chk_fail_local")
                 hasCanary = true;
-            if (isDyn && isUndef && rawName.size() > 6
+            if (table.isDyn && isUndef && rawName.size() > 6
                 && rawName.startsWith(QLatin1String("__")) && rawName.endsWith(QLatin1String("_chk")))
                 hasFortify = true;
 
@@ -980,7 +1078,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 sym.kind = "Import";
                 sym.section = "UND";
             } else {
-                sym.kind = (isDyn && (sym.binding == "GLOBAL" || sym.binding == "WEAK" || sym.binding == "UNIQUE")) ? "Export" : "Symbol";
+                sym.kind = (table.isDyn && (sym.binding == "GLOBAL" || sym.binding == "WEAK" || sym.binding == "UNIQUE")) ? "Export" : "Symbol";
                 if (!secIndexKnown) {
                     // The file set the escape marker and then left out the
                     // SHT_SYMTAB_SHNDX table that holds the real index, so the
@@ -1014,6 +1112,60 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 sym.name = demangleWithin(rawName, &demangledByteBudget);
                 out.symbols.append(sym);
             }
+        }
+    };
+
+    bool sawDynsym = false;
+    for (int sIdx = 0; sIdx < rawSections.size(); ++sIdx) {
+        if (symbolBudget == 0 || nameByteBudget == 0)
+            break;
+        const auto &sh = rawSections[sIdx];
+        if (sh.type != 2 && sh.type != 11)
+            continue;
+        if (sh.link == kShnUndef || sh.link >= shnum)
+            continue;
+        RawShdr strSec;
+        if (!readShdr(sh.link, &strSec) || strSec.type == 0 || strSec.type == 8)
+            continue;
+        const uint64_t entSize = sh.entsize > 0 ? sh.entsize : (is64 ? 24 : 16);
+        if (entSize < (is64 ? 24 : 16) || !r.inRange(sh.offset, sh.size))
+            continue;
+        SymbolTable table;
+        table.offset = sh.offset;
+        table.count = sh.size / entSize;
+        table.entSize = entSize;
+        table.strOffset = strSec.offset;
+        table.strSize = strSec.size;
+        table.isDyn = (sh.type == 11);
+        if (table.isDyn && table.count > 0)
+            sawDynsym = true;
+
+        const auto shndxIt = shndxTableFor.constFind(static_cast<uint32_t>(sIdx));
+        if (shndxIt != shndxTableFor.constEnd()) {
+            const auto &shndxSec = rawSections[*shndxIt];
+            if (r.inRange(shndxSec.offset, shndxSec.size)) {
+                table.shndxOffset = shndxSec.offset;
+                table.shndxCount = shndxSec.size / 4;
+            }
+        }
+
+        readSymbols(table);
+    }
+
+    // The loader never looks at section headers, so sstrip and most packers
+    // drop them. The dynamic symbols are still there, behind DT_SYMTAB.
+    if (!sawDynsym && dynValues.contains(kDtSymtab)) {
+        SymbolTable table;
+        table.isDyn = true;
+        table.entSize = is64 ? 24 : 16; // ld.so ignores DT_SYMENT as well
+        uint64_t symAvail = 0;
+        if (locateAddress(dynValues.value(kDtSymtab), &table.offset, &symAvail)
+            && locateDynamicTable(kDtStrtab, kDtStrsz, &table.strOffset, &table.strSize)) {
+            const uint64_t fits = symAvail / table.entSize;
+            table.count = std::min(countDynamicSymbols(r, is64, eMachine, dynValues, fits, locateAddress), fits);
+            // Entry 0 is always the null symbol: alone it proves nothing.
+            if (table.count > 1)
+                readSymbols(table);
         }
     }
 

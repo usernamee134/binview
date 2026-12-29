@@ -1862,7 +1862,7 @@ private slots:
         if (f.open(QIODevice::ReadOnly))
             QCOMPARE(parse(f.readAll()).fileType, QString("Shared Object (.so)"));
 
-        // No section headers, hence no symbol table to judge by.
+        // Neither section nor program headers, hence no symbols to judge by.
         QFile self(QCoreApplication::applicationFilePath());
         QVERIFY(self.open(QIODevice::ReadOnly));
         QByteArray elf = self.readAll();
@@ -1870,6 +1870,7 @@ private slots:
             putU64(elf, 0x28, 0);  // e_shoff
             putU16(elf, 0x3c, 0);  // e_shnum
             putU16(elf, 0x3e, 0);  // e_shstrndx
+            putU16(elf, 0x38, 0);  // e_phnum
             QCOMPARE(status(parse(elf), "Stack Canary"), QString("Unknown"));
             QCOMPARE(status(parse(elf), "FORTIFY"), QString("Unknown"));
         }
@@ -1972,6 +1973,79 @@ private slots:
         Backend backend(nullptr, dir.filePath("recent.json"));
         QVERIFY(backend.openFile(dir.filePath("a ")));
         QCOMPARE(backend.rawSize(), static_cast<size_t>(200));
+    }
+
+    void readsDynamicSymbolsWithoutSectionHeaders() {
+        auto parse = [](const synth::SectionlessOptions &opt) {
+            const QByteArray elf = synth::buildSectionlessElf64(opt);
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+        };
+        auto names = [](const ParsedBinary &p) {
+            QStringList out;
+            for (const auto &s : p.symbols)
+                out.append(s.kind + ' ' + s.rawName);
+            return out;
+        };
+        auto canary = [](const ParsedBinary &p) {
+            for (const auto &m : p.mitigations)
+                if (m.name == "Stack Canary")
+                    return m.status;
+            return QString();
+        };
+        const QStringList imports{"Import puts", "Import __stack_chk_fail"};
+        const QStringList all = imports + QStringList{"Export exported_fn"};
+
+        synth::SectionlessOptions gnu;
+        ParsedBinary p = parse(gnu);
+        QVERIFY(p.sections.isEmpty());
+        QCOMPARE(names(p), all);
+        QCOMPARE(canary(p), QString("Enabled"));
+        QCOMPARE(p.symbols.last().address, uint64_t(0x400010));
+
+        synth::SectionlessOptions sysv;
+        sysv.gnuHash = false;
+        sysv.sysvHash = true;
+        QCOMPARE(names(parse(sysv)), all);
+
+        // The stub names no imports; only the relocations do.
+        synth::SectionlessOptions stub;
+        stub.gnuHashStub = true;
+        p = parse(stub);
+        QVERIFY(p.symbols.isEmpty());
+        QCOMPARE(canary(p), QString("Unknown"));
+        stub.relocations = true;
+        QCOMPARE(names(parse(stub)), imports);
+
+        // Damaged counts are dropped, not believed.
+        synth::SectionlessOptions endless;
+        endless.unterminatedChain = true;
+        QVERIFY(parse(endless).symbols.isEmpty());
+        sysv.sysvChains = 0xffffffff;
+        QVERIFY(parse(sysv).symbols.isEmpty());
+        sysv.relocations = true;
+        sysv.relocatedSymbol = 0xfffffff0;
+        QVERIFY(parse(sysv).symbols.isEmpty());
+    }
+
+    void sectionHeadersDoNotChangeTheDynamicSymbols() {
+        QFile self(QCoreApplication::applicationFilePath());
+        QVERIFY(self.open(QIODevice::ReadOnly));
+        QByteArray elf = self.readAll();
+        if (elf.size() < 64 || elf[4] != 2)
+            QSKIP("needs an ELF64 test binary");
+        auto imports = [&elf] {
+            const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+            QSet<QString> out;
+            for (const auto &s : p.symbols)
+                if (s.kind == "Import")
+                    out.insert(s.rawName);
+            return out;
+        };
+        const QSet<QString> before = imports();
+        QVERIFY(!before.isEmpty());
+        std::memset(elf.data() + 40, 0, 8); // e_shoff
+        std::memset(elf.data() + 60, 0, 4); // e_shnum, e_shstrndx
+        QCOMPARE(imports(), before);
     }
 
     void stripsSymbolVersionsFromSymtabNames() {
