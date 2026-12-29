@@ -78,6 +78,7 @@ void printUsage(QTextStream &out) {
         << "  --strings                       Print extracted ASCII & UTF-16LE strings (paged)\n"
         << "  --all                           Include full report + symbols + strings (paged)\n"
         << "  --disasm <function|address> [n] Disassemble a function, or n instructions (x86, ARM64)\n"
+        << "  --xrefs <name|address|string>   Show what calls or uses it (x86, ARM64)\n"
         << "  --gadgets                       List ROP gadgets (x86, ARM64; paged)\n"
         << "  --diff <file>                   Show what changed from <file>, the older version\n"
         << "  -f, --filter <text>             Filter symbols, strings or gadgets by substring\n"
@@ -399,6 +400,29 @@ QJsonObject disassemblyToJson(const Disassembly &d) {
     return {{"title", d.title}, {"addressHex", hexAddress(d.address)}, {"truncated", d.truncated}, {"lines", lines}};
 }
 
+void printReferences(QTextStream &out, const ReferenceList &list, const Ansi &c) {
+    out << c.yellow() << "References to" << c.reset() << " " << terminalSafe(list.title) << "\n";
+    for (const auto &ref : list.references)
+        out << c.cyan() << hexAddress(ref.address).leftJustified(20) << c.reset()
+            << ref.kindName().leftJustified(9) << terminalSafe(ref.place) << "\n";
+    out << c.dim() << "(" << list.references.size() << " found"
+        << (list.truncated ? "; the search hit its limit" : "") << ")" << c.reset() << "\n";
+}
+
+QJsonObject referencesToJson(const ReferenceList &list) {
+    QJsonArray rows;
+    for (const auto &ref : list.references) {
+        QJsonObject row{{"addressHex", hexAddress(ref.address)}, {"kind", ref.kindName()}};
+        if (!ref.place.isEmpty())
+            row.insert("place", ref.place);
+        if (ref.function != 0)
+            row.insert("functionHex", hexAddress(ref.function));
+        rows.append(row);
+    }
+    return {{"title", list.title}, {"addressHex", hexAddress(list.address)}, {"truncated", list.truncated},
+            {"references", rows}};
+}
+
 void printGadgets(QTextStream &out, const RopResult &result, const Ansi &c, const QString &filter) {
     out << c.yellow() << "ROP Gadgets" << c.reset() << "\n";
     int matched = 0;
@@ -601,7 +625,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.7.1");
+    app.setApplicationVersion("0.8.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -623,7 +647,7 @@ int runCli(int argc, char *argv[]) {
     QString hexAddr;
     uint64_t hexLen = 256;
     bool gadgetsFlag = false;
-    QString disasmExpr, diffPath;
+    QString disasmExpr, diffPath, xrefsExpr;
     int disasmCount = 0;
 
     QStringList positional;
@@ -704,6 +728,15 @@ int runCli(int argc, char *argv[]) {
             continue;
         }
 
+        if (a == "--xrefs") {
+            if (i + 1 >= args.size() || args.at(i + 1).trimmed().isEmpty()) {
+                err << "Option --xrefs requires a function, an import, a string or an address.\n";
+                return 2;
+            }
+            xrefsExpr = args.at(++i);
+            continue;
+        }
+
         if (a == "--diff") {
             if (i + 1 >= args.size() || args.at(i + 1).isEmpty()) {
                 err << "Option --diff requires a file to compare with.\n";
@@ -762,7 +795,7 @@ int runCli(int argc, char *argv[]) {
         const QString first = positional.first();
         const bool hasExplicitMode = jsonFlag || allFlag || explicitSections || explicitSymbols
                                   || explicitStrings || hexFlag || gadgetsFlag
-                                  || !disasmExpr.isEmpty() || !diffPath.isEmpty();
+                                  || !disasmExpr.isEmpty() || !diffPath.isEmpty() || !xrefsExpr.isEmpty();
         // With a mode flag a lone "strings" is a file of that name, but
         // "symbols --json ./target" still names a subcommand and a file.
         if (!firstPositionalAfterEndOfOptions && (!hasExplicitMode || positional.size() > 1)
@@ -825,6 +858,20 @@ int runCli(int argc, char *argv[]) {
             return 2;
         }
     }
+    ReferenceList references;
+    if (!xrefsExpr.isEmpty()) {
+        const Disassembler disassembler(backend.rawData(), backend.rawSize(), backend.parsed());
+        uint64_t address = 0;
+        if (!disassembler.resolveReferenced(xrefsExpr, &address)) {
+            err << "No function, import, string or address: " << terminalSafe(xrefsExpr) << "\n";
+            return 2;
+        }
+        references = disassembler.references(address);
+        if (!references.error.isEmpty()) {
+            err << terminalSafe(references.error) << "\n";
+            return 2;
+        }
+    }
     RopResult gadgets;
     if (gadgetsFlag) {
         gadgets = findRopGadgets(backend.rawData(), backend.rawSize(), backend.parsed());
@@ -840,7 +887,7 @@ int runCli(int argc, char *argv[]) {
 
     const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
                           || mode == "sections" || mode == "symbols" || mode == "strings"
-                          || gadgetsFlag || disassembly.lines.size() > 32 || diff.entries.size() > 32
+                          || gadgetsFlag || disassembly.lines.size() > 32 || references.references.size() > 32 || diff.entries.size() > 32
                           || (hexFlag && hexLen > 512);
     const bool usePager = isTty && !noPager && (forcePager || largeOutput);
 
@@ -855,6 +902,8 @@ int runCli(int argc, char *argv[]) {
             root.insert("strings", stringsToJson(backend.parsed(), filterText));
         if (!disasmExpr.isEmpty())
             root.insert("disassembly", disassemblyToJson(disassembly));
+        if (!xrefsExpr.isEmpty())
+            root.insert("xrefs", referencesToJson(references));
         if (gadgetsFlag)
             root.insert("gadgets", gadgetsToJson(gadgets, filterText));
         if (!diffPath.isEmpty())
@@ -866,11 +915,13 @@ int runCli(int argc, char *argv[]) {
             err << terminalSafe(hexErr) << "\n";
             return 2;
         }
-    } else if (!disasmExpr.isEmpty() || gadgetsFlag || !diffPath.isEmpty()) {
+    } else if (!disasmExpr.isEmpty() || !xrefsExpr.isEmpty() || gadgetsFlag || !diffPath.isEmpty()) {
         if (!diffPath.isEmpty())
             printDiff(bufOut, diff, diffPath, target, color);
         if (!disasmExpr.isEmpty())
             printDisassembly(bufOut, disassembly, color);
+        if (!xrefsExpr.isEmpty())
+            printReferences(bufOut, references, color);
         if (gadgetsFlag)
             printGadgets(bufOut, gadgets, color, filterText);
     } else {
@@ -919,7 +970,7 @@ bool shouldLaunchGui(int argc, char *argv[]) {
         if (arg == "--gui" || (i == 1 && arg == "open"))
             return true;
         if (arg == "-f" || arg == "--filter" || arg == "--min" || arg == "--hex"
-            || arg == "--disasm" || arg == "--diff")
+            || arg == "--disasm" || arg == "--diff" || arg == "--xrefs")
             ++i;
     }
     return false;
@@ -933,7 +984,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.7.1");
+    app.setApplicationVersion("0.8.0");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));
@@ -959,7 +1010,7 @@ int main(int argc, char *argv[]) {
             if (a == "--gui" || (i == 1 && a == "open"))
                 continue;
             if (a == "-f" || a == "--filter" || a == "--min" || a == "--hex"
-                || a == "--disasm" || a == "--diff") {
+                || a == "--disasm" || a == "--diff" || a == "--xrefs") {
                 ++i; // its value is not the file to open
                 bool isLength = false;
                 if ((a == "--hex" || a == "--disasm") && i + 1 < args.size())

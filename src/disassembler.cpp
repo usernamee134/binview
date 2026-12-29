@@ -32,8 +32,10 @@ Disassembler::Disassembler(const uint8_t *data, size_t size, const ParsedBinary 
                 m_slots.insert(sym.gotAddress, sym.name);
             if (isPe && sym.address != 0)
                 m_slots.insert(sym.address, sym.name);
-            if (sym.pltAddress != 0)
+            if (sym.pltAddress != 0) {
+                m_stubs.insert(sym.pltAddress);
                 m_functions.insert(sym.pltAddress, isPe ? sym.name : sym.name + QLatin1String("@plt"));
+            }
             continue;
         }
         if (sym.address == 0)
@@ -46,10 +48,14 @@ Disassembler::Disassembler(const uint8_t *data, size_t size, const ParsedBinary 
                 m_functionSizes.insert(sym.address, sym.size);
         } else if (sym.type == QLatin1String("OBJECT")) {
             m_objects.insert(sym.address, sym.name);
+            if (sym.size != 0)
+                m_objectSizes.insert(sym.address, sym.size);
         }
     }
     m_functionStarts = m_functions.keys();
     std::sort(m_functionStarts.begin(), m_functionStarts.end());
+    m_objectStarts = m_objects.keys();
+    std::sort(m_objectStarts.begin(), m_objectStarts.end());
 
     for (int i = 0; i < meta.strings.size(); ++i)
         if (meta.strings[i].virtualAddress != 0)

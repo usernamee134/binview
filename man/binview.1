@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.7.1" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.8.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -66,6 +66,12 @@ Disassemble a function, or
 instructions, with calls, imports and strings named next to the code. A name
 that is also a hexadecimal number is taken as a name; write 0x before an
 address to be sure. x86, x86\-64 and ARM64 only.
+.TP
+.BI \-\-xrefs " name|address|string"
+List every place that calls, jumps to, loads, or stores a pointer to the given
+function, import, string, or address. An import is found through both its PLT
+stub and its GOT slot. An exact name is preferred over reading it as a number.
+x86, x86\-64 and ARM64 only.
 .TP
 .B \-\-gadgets
 List unique ROP gadgets of up to six instructions. x86, x86\-64 and ARM64 only.

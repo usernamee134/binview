@@ -32,7 +32,7 @@ build() {
         -fno-omit-frame-pointer \
         -DQT_NO_DEBUG \
         -I "$ROOT/src" $QT_INC \
-        "$ROOT/src/binaryparser.cpp" "$ROOT/src/stringxrefs.cpp" "$ROOT/src/disassembler.cpp" \
+        "$ROOT/src/binaryparser.cpp" "$ROOT/src/stringxrefs.cpp" "$ROOT/src/coderefs.cpp" "$ROOT/src/disassembler.cpp" \
         "$ROOT/src/ropgadgets.cpp" "$ROOT/src/binarydiff.cpp" "$ROOT/fuzz/fuzz_parse.cpp" \
         $QT_LIB -liberty -lcapstone -o "$BIN"
 }

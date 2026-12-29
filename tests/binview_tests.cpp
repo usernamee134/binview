@@ -2049,6 +2049,50 @@ private slots:
                      .disassemble(0x4003a0).error.isEmpty());
     }
 
+    void listsWhatRefersToAnAddress() {
+        synth::SectionlessOptions opt;
+        opt.code = true;
+        opt.relocations = true;
+        QByteArray elf = synth::buildSectionlessElf64(opt);
+        auto make = [&elf] {
+            const ParsedBinary p = BinaryParser::parseMemory(
+                reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+            return std::make_pair(p, elf);
+        };
+        const ParsedBinary p = make().first;
+        const Disassembler dis(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), p);
+
+        // The import's stub, by name and by address, and who calls it.
+        uint64_t stub = 0;
+        QVERIFY(dis.resolveReferenced("__stack_chk_fail", &stub));
+        QCOMPARE(stub, uint64_t(0x4003c0));
+        const ReferenceList calls = dis.references(stub);
+        QVERIFY2(calls.error.isEmpty(), qPrintable(calls.error));
+        QCOMPARE(calls.references.size(), 1);
+        QCOMPARE(calls.references[0].address, uint64_t(0x4003a7));
+        QCOMPARE(calls.references[0].kind, CodeReference::Call);
+
+        // Code that forms the address of the "puts" string.
+        uint64_t strAddr = 0;
+        QVERIFY(dis.resolveReferenced("0x400281", &strAddr));
+        const ReferenceList loads = dis.references(strAddr);
+        QCOMPARE(loads.references.size(), 1);
+        QCOMPARE(loads.references[0].address, uint64_t(0x4003a0));
+        QCOMPARE(loads.references[0].kind, CodeReference::Address);
+
+        // An exact symbol name wins over reading it as hexadecimal.
+        uint64_t addr = 0;
+        QVERIFY(dis.resolveReferenced("exported_fn", &addr));
+        QCOMPARE(addr, uint64_t(0x400010));
+        QVERIFY(!dis.resolveReferenced("nosuch", &addr));
+
+        // The architecture without a decoder reports instead of guessing.
+        putU16(elf, 18, 8); // MIPS
+        const ParsedBinary mips = make().first;
+        QVERIFY(!Disassembler(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), mips)
+                     .references(0x4003c0).error.isEmpty());
+    }
+
     void namesFunctionsInWindowsFiles() {
         QByteArray pe = synth::buildPe64WithFunctions();
         auto parse = [&pe] {

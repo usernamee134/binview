@@ -13,7 +13,7 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` reads the target 
 - **First-Principles Security Hardening Audit**: Computes `PIE`, `NX`, `RELRO` (Full/Partial/None), `Stack Canary`, `FORTIFY`, **Intel CET (`IBT` + `SHSTK`)**, **ARM64 (`BTI` + `PAC`)**, `TEXTREL`, `RPATH/RUNPATH` for ELF; `ASLR`, `HighEntropyVA`, `DEP/NX`, `CFG`, `CET: SHSTK`, `NoSEH`, `Authenticode`, `.NET/CLR` for PE; and `PIE` / `NX Stack` / `NX Heap` / `Stack Canary` / `FORTIFY` for Mach-O.
 - **Shannon Entropy & Section Map**: Calculates overall and per-section entropy, renders a 128-bucket entropy graph with a `7.2` packed/encrypted threshold line, and provides a clickable proportional section map.
 - **C++ Demangling & Fast Filtering**: Lists ELF (also without section headers), PE and Mach-O symbols with the library each PE and Mach-O import comes from, demangles C++ symbols natively with a bound on the output size, extracts ASCII and UTF-16LE strings with section and VA mapping, and filters interactively in GUI or via `--filter` in CLI.
-- **Made for CTF**: PLT and GOT addresses next to every ELF import, the functions of a `.exe` or `.dll` even without symbols (64-bit) and the stubs its imports are called through, the code that uses each string, a disassembler that names calls and strings (`--disasm`, x86 and ARM64), ROP gadgets (`--gadgets`), marks on imports such as `gets` and `system`, and a comparison of two versions of a file (`--diff`).
+- **Made for CTF**: PLT and GOT addresses next to every ELF import, the functions of a `.exe` or `.dll` even without symbols (64-bit) and the stubs its imports are called through, what calls or uses any function, import or string (`--xrefs`), the code that uses each string, a disassembler that names calls and strings (`--disasm`, x86 and ARM64), ROP gadgets (`--gadgets`), marks on imports such as `gets` and `system`, and a comparison of two versions of a file (`--diff`).
 - **Virtualized Hex Viewer & Data Inspector**: Hex + ASCII viewer with `Ctrl+G` jump by VA/offset, `Ctrl+F` hex wildcard (`7f 45 ?? 46`) or text search, `Offset / VA` column toggle, live LE/BE Data Inspector (`uint8`–`uint64`, `float32`/`float64`), and copy as Hex, C array, or Python `bytes`.
 - **Safe on Untrusted Files**: Control and bidi characters in names are escaped before they reach the terminal, the GUI shows them as plain text and makes no network requests, and rebuilding or truncating an open file (up to 512 MiB) does not crash the viewer.
 - **Omarchy Native**: Follows Omarchy's active accent color, Hyprland corner radius, and language (`en`, `ru`, `da`) live; opens via `xdg-desktop-portal`, drag-and-drop, persistent recent files, or CLI, and auto-reloads on recompile.
@@ -42,6 +42,7 @@ binview ./chall --all                  # Full symbols + strings in pager (less -
 binview ./chall --strings --filter http # Filtered strings in pager
 binview ./chall --hex 0x1000 128       # Hex + ASCII dump from VA or offset
 binview ./chall --disasm main          # Disassemble a function, calls and strings named
+binview ./chall --xrefs system       # Everything that calls or reaches system
 binview ./chall --gadgets -f 'pop rdi'  # ROP gadgets
 binview ./new --diff ./old             # What changed between two versions
 binview ./chall --json                 # JSON report in pager (pipes raw automatically)

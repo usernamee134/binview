@@ -13,6 +13,7 @@ _binview() {
         '--strings[print extracted ASCII and UTF-16LE strings]' \
         '--all[print the full report with all symbols and strings]' \
         '--disasm[disassemble a function or address]:function or address:' \
+        '--xrefs[show what calls or uses a function, import, string or address]:name or address:' \
         '--gadgets[list ROP gadgets]' \
         '--diff[show what changed since an older version]:older file:_files' \
         {-f,--filter}'[restrict symbols, strings or gadgets to a substring]:text:' \

@@ -47,8 +47,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     // These decode code found through the same untrusted headers.
     const Disassembler disassembler(data, size, p);
     (void)disassembler.disassemble(p.entryPoint, 64);
-    if (!p.symbols.isEmpty())
+    if (!p.symbols.isEmpty()) {
         (void)disassembler.disassemble(p.symbols.last().address);
+        (void)disassembler.references(p.symbols.last().address);
+    }
+    (void)disassembler.references(p.entryPoint);
     if (size <= 4096)
         (void)findRopGadgets(data, size, p, 4);
     (void)diffBinaries(p, p, data, size, data, size);

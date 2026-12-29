@@ -31,6 +31,7 @@ SOURCES += \
     src/main.cpp \
     src/binaryparser.cpp \
     src/stringxrefs.cpp \
+    src/coderefs.cpp \
     src/disassembler.cpp \
     src/binarydiff.cpp \
     src/ropgadgets.cpp \
