@@ -22,8 +22,11 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "binarydiff.h"
+#include "disassembler.h"
 #include "offlinenetwork.h"
 #include "portalfilepicker.h"
+#include "ropgadgets.h"
 #include "terminaltext.h"
 #include "theme.h"
 #include "translator.h"
@@ -74,7 +77,11 @@ void printUsage(QTextStream &out) {
         << "  --symbols                       Print full demangled imports / exports / symbols (paged)\n"
         << "  --strings                       Print extracted ASCII & UTF-16LE strings (paged)\n"
         << "  --all                           Include full report + symbols + strings (paged)\n"
-        << "  -f, --filter <text>             Filter symbols or strings by substring (case-insensitive)\n"
+        << "  --disasm <function|address> [n] Disassemble a function, or n instructions (x86, ARM64)\n"
+        << "  --gadgets                       List ROP gadgets (x86, ARM64; paged)\n"
+        << "  --diff <file>                   Show what changed from <file>, the older version\n"
+        << "  -f, --filter <text>             Filter symbols, strings or gadgets by substring\n"
+        << "                                  (case-insensitive)\n"
         << "  --hex <offset|va> [len]         Dump hex + ASCII slice (len is decimal or 0x...,\n"
         << "                                  default 256 bytes)\n"
         << "  --min <N>                       Minimum string length (default: 4)\n"
@@ -218,11 +225,16 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
     }
 }
 
+QString hexAddress(uint64_t value) {
+    return QString("0x%1").arg(value, 0, 16);
+}
+
 bool symbolMatches(const BinarySymbol &sym, const QString &filter) {
     return filter.isEmpty()
         || sym.name.contains(filter, Qt::CaseInsensitive)
         || sym.rawName.contains(filter, Qt::CaseInsensitive)
         || sym.library.contains(filter, Qt::CaseInsensitive)
+        || sym.risk.contains(filter, Qt::CaseInsensitive)
         || sym.section.contains(filter, Qt::CaseInsensitive);
 }
 
@@ -237,11 +249,18 @@ QJsonArray symbolsToJson(const ParsedBinary &p, const QString &filter) {
     for (const auto &sym : p.symbols) {
         if (!symbolMatches(sym, filter))
             continue;
-        arr.append(QJsonObject{{"name", sym.name}, {"rawName", sym.rawName}, {"library", sym.library},
-                               {"kind", sym.kind}, {"type", sym.type}, {"binding", sym.binding},
-                               {"section", sym.section},
-                               {"addressHex", QString("0x%1").arg(sym.address, 0, 16)},
-                               {"size", static_cast<qint64>(sym.size)}});
+        QJsonObject row{{"name", sym.name}, {"rawName", sym.rawName}, {"library", sym.library},
+                        {"kind", sym.kind}, {"type", sym.type}, {"binding", sym.binding},
+                        {"section", sym.section},
+                        {"addressHex", hexAddress(sym.address)},
+                        {"size", static_cast<qint64>(sym.size)}};
+        if (sym.gotAddress != 0)
+            row.insert("gotHex", hexAddress(sym.gotAddress));
+        if (sym.pltAddress != 0)
+            row.insert("pltHex", hexAddress(sym.pltAddress));
+        if (!sym.risk.isEmpty())
+            row.insert("risk", sym.risk);
+        arr.append(row);
     }
     return arr;
 }
@@ -251,8 +270,12 @@ QJsonArray stringsToJson(const ParsedBinary &p, const QString &filter) {
     for (const auto &s : p.strings) {
         if (!stringMatches(s, filter))
             continue;
+        QJsonArray references;
+        for (uint64_t from : s.references)
+            references.append(hexAddress(from));
         arr.append(QJsonObject{{"value", s.value}, {"encoding", s.encoding}, {"section", s.section},
-                               {"offsetHex", QString("0x%1").arg(s.fileOffset, 0, 16)}});
+                               {"offsetHex", hexAddress(s.fileOffset)},
+                               {"references", references}, {"referenceCount", s.referenceCount}});
     }
     return arr;
 }
@@ -273,7 +296,14 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
             << c.cyan() << (sym.address ? QString("0x%1").arg(sym.address, 0, 16) : QString("—")).leftJustified(16) << c.reset()
             << sym.type.leftJustified(9)
             << source.left(18).leftJustified(20)
-            << sym.name << "\n";
+            << sym.name;
+        if (sym.pltAddress != 0)
+            out << c.dim() << "  plt=" << c.reset() << hexAddress(sym.pltAddress);
+        if (sym.gotAddress != 0)
+            out << c.dim() << "  got=" << c.reset() << hexAddress(sym.gotAddress);
+        if (!sym.risk.isEmpty())
+            out << c.yellow() << "  ! " << sym.risk << c.reset();
+        out << "\n";
         ++matched;
     }
     out << c.dim() << "(" << matched << " / " << p.symbols.size() << " symbols shown)" << c.reset() << "\n";
@@ -291,7 +321,18 @@ void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
         out << c.cyan() << QString("0x%1").arg(s.fileOffset, 8, 16, QChar('0')) << c.reset() << " "
             << c.dim() << QString("[%1]").arg(s.encoding).leftJustified(11)
             << (s.section.isEmpty() ? QString("—") : s.section).left(14).leftJustified(15) << c.reset()
-            << s.value << "\n";
+            << s.value;
+        if (s.referenceCount > 0) {
+            constexpr int kShown = 3;
+            QStringList from;
+            for (int i = 0; i < std::min<int>(kShown, static_cast<int>(s.references.size())); ++i)
+                from.append(hexAddress(s.references[i]));
+            out << c.dim() << "  <- " << from.join(", ");
+            if (s.referenceCount > from.size())
+                out << " +" << s.referenceCount - from.size();
+            out << c.reset();
+        }
+        out << "\n";
         ++matched;
     }
     out << c.dim() << "(" << matched << " / " << p.strings.size() << " strings shown)" << c.reset() << "\n";
@@ -317,6 +358,96 @@ bool parseHexAddress(const QString &expr, uint64_t *out) {
         return false;
     *out = val;
     return true;
+}
+
+QString hexBytes(const QByteArray &bytes) {
+    return QString::fromLatin1(bytes.toHex(' '));
+}
+
+void printDisassembly(QTextStream &out, const Disassembly &d, const Ansi &c) {
+    out << c.yellow() << "Disassembly" << c.reset() << " " << terminalSafe(d.title) << "\n";
+    int width = 0;
+    for (const auto &line : d.lines)
+        width = std::max(width, static_cast<int>(line.bytes.size()) * 3);
+    for (const auto &line : d.lines) {
+        if (!line.label.isEmpty())
+            out << "\n" << c.green() << terminalSafe(line.label) << ":" << c.reset() << "\n";
+        out << c.cyan() << hexAddress(line.address).leftJustified(12) << c.reset()
+            << c.dim() << hexBytes(line.bytes).leftJustified(width + 1) << c.reset()
+            << line.text;
+        if (!line.comment.isEmpty())
+            out << c.dim() << "  ; " << terminalSafe(line.comment) << c.reset();
+        out << "\n";
+    }
+    if (d.truncated)
+        out << c.dim() << "(stopped after " << d.lines.size() << " instructions)" << c.reset() << "\n";
+}
+
+QJsonObject disassemblyToJson(const Disassembly &d) {
+    QJsonArray lines;
+    for (const auto &line : d.lines) {
+        QJsonObject row{{"addressHex", hexAddress(line.address)}, {"bytes", hexBytes(line.bytes)},
+                        {"text", line.text}};
+        if (!line.label.isEmpty())
+            row.insert("label", line.label);
+        if (!line.comment.isEmpty())
+            row.insert("comment", line.comment);
+        if (line.target != 0)
+            row.insert("targetHex", hexAddress(line.target));
+        lines.append(row);
+    }
+    return {{"title", d.title}, {"addressHex", hexAddress(d.address)}, {"truncated", d.truncated}, {"lines", lines}};
+}
+
+void printGadgets(QTextStream &out, const RopResult &result, const Ansi &c, const QString &filter) {
+    out << c.yellow() << "ROP Gadgets" << c.reset() << "\n";
+    int matched = 0;
+    for (const auto &g : result.gadgets) {
+        if (!g.text.contains(filter, Qt::CaseInsensitive))
+            continue;
+        out << c.cyan() << hexAddress(g.address).leftJustified(20) << c.reset() << g.text << "\n";
+        ++matched;
+    }
+    out << c.dim() << "(" << matched << " / " << result.gadgets.size() << " unique gadgets shown"
+        << (result.truncated ? "; the search hit its limit" : "") << ")" << c.reset() << "\n";
+}
+
+QJsonArray gadgetsToJson(const RopResult &result, const QString &filter) {
+    QJsonArray arr;
+    for (const auto &g : result.gadgets)
+        if (g.text.contains(filter, Qt::CaseInsensitive))
+            arr.append(QJsonObject{{"addressHex", hexAddress(g.address)}, {"text", g.text}, {"bytes", hexBytes(g.bytes)}});
+    return arr;
+}
+
+void printDiff(QTextStream &out, const BinaryDiff &diff, const QString &before, const QString &after, const Ansi &c) {
+    out << c.yellow() << "Changes" << c.reset() << " " << terminalSafe(before) << " -> " << terminalSafe(after) << "\n";
+    QString category;
+    for (const auto &e : diff.entries) {
+        if (e.category != category) {
+            category = e.category;
+            out << "\n" << c.bold() << category << c.reset() << "\n";
+        }
+        const bool added = e.change == "added", removed = e.change == "removed";
+        out << "  " << (added ? c.green() : (removed ? c.red() : c.yellow()))
+            << (added ? "+ " : (removed ? "- " : "~ ")) << c.reset() << terminalSafe(e.name);
+        const QString detail = added ? e.after : (removed ? e.before : e.before + " -> " + e.after);
+        if (!detail.isEmpty())
+            out << c.dim() << "  " << terminalSafe(detail) << c.reset();
+        out << "\n";
+    }
+    if (diff.entries.isEmpty())
+        out << "No differences found.\n";
+    if (diff.truncated)
+        out << c.dim() << "(more differences than can be listed)" << c.reset() << "\n";
+}
+
+QJsonObject diffToJson(const BinaryDiff &diff, const QString &before, const QString &after) {
+    QJsonArray entries;
+    for (const auto &e : diff.entries)
+        entries.append(QJsonObject{{"category", e.category}, {"name", e.name}, {"change", e.change},
+                                   {"before", e.before}, {"after", e.after}});
+    return {{"before", before}, {"after", after}, {"truncated", diff.truncated}, {"entries", entries}};
 }
 
 bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrExpr, uint64_t length, const Ansi &c, QString *errOut) {
@@ -470,7 +601,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.5.0");
+    app.setApplicationVersion("0.6.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -491,6 +622,9 @@ int runCli(int argc, char *argv[]) {
     bool hexFlag = false;
     QString hexAddr;
     uint64_t hexLen = 256;
+    bool gadgetsFlag = false;
+    QString disasmExpr, diffPath;
+    int disasmCount = 0;
 
     QStringList positional;
     bool endOfOptions = false;
@@ -514,6 +648,7 @@ int runCli(int argc, char *argv[]) {
         if (a == "--sections")                { explicitSections = true; continue; }
         if (a == "--symbols")                 { explicitSymbols = true; continue; }
         if (a == "--strings")                 { explicitStrings = true; continue; }
+        if (a == "--gadgets")                 { gadgetsFlag = true; continue; }
         if (a == "--pager" || a == "-p")      { forcePager = true; continue; }
         if (a == "--no-color")                { noColorFlag = true; continue; }
         if (a == "--gui")                     { continue; }  // consumed before runCli
@@ -545,6 +680,36 @@ int runCli(int argc, char *argv[]) {
                 return 2;
             }
             filterText = args.at(++i);
+            continue;
+        }
+
+        if (a == "--disasm") {
+            if (i + 1 >= args.size() || args.at(i + 1).trimmed().isEmpty()) {
+                err << "Option --disasm requires a function name or an address.\n";
+                return 2;
+            }
+            disasmExpr = args.at(++i);
+            if (i + 1 < args.size() && !args.at(i + 1).startsWith('-')) {
+                bool okCount = false;
+                const int parsed = args.at(i + 1).toInt(&okCount, 0);
+                if (okCount) {
+                    if (parsed < 1 || parsed > 1000000) {
+                        err << "Instruction count for --disasm must be between 1 and 1000000.\n";
+                        return 2;
+                    }
+                    disasmCount = parsed;
+                    ++i;
+                }
+            }
+            continue;
+        }
+
+        if (a == "--diff") {
+            if (i + 1 >= args.size() || args.at(i + 1).isEmpty()) {
+                err << "Option --diff requires a file to compare with.\n";
+                return 2;
+            }
+            diffPath = args.at(++i);
             continue;
         }
 
@@ -596,7 +761,8 @@ int runCli(int argc, char *argv[]) {
         int used = 1;
         const QString first = positional.first();
         const bool hasExplicitMode = jsonFlag || allFlag || explicitSections || explicitSymbols
-                                  || explicitStrings || hexFlag;
+                                  || explicitStrings || hexFlag || gadgetsFlag
+                                  || !disasmExpr.isEmpty() || !diffPath.isEmpty();
         // With a mode flag a lone "strings" is a file of that name, but
         // "symbols --json ./target" still names a subcommand and a file.
         if (!firstPositionalAfterEndOfOptions && (!hasExplicitMode || positional.size() > 1)
@@ -634,8 +800,47 @@ int runCli(int argc, char *argv[]) {
         err.flush();
     }
 
+    Backend older;
+    if (!diffPath.isEmpty()) {
+        older.setRecordsRecentFiles(false);
+        if (!older.openUrl(diffPath)) {
+            err << terminalSafe(older.errorMessage()) << "\n";
+            return 1;
+        }
+    }
+
+    // Worked out before anything is printed, so that a failure leaves no half
+    // of a report behind.
+    Disassembly disassembly;
+    if (!disasmExpr.isEmpty()) {
+        const Disassembler disassembler(backend.rawData(), backend.rawSize(), backend.parsed());
+        uint64_t address = 0;
+        if (!disassembler.resolve(disasmExpr, &address)) {
+            err << "No function or address: " << terminalSafe(disasmExpr) << "\n";
+            return 2;
+        }
+        disassembly = disassembler.disassemble(address, disasmCount);
+        if (!disassembly.error.isEmpty()) {
+            err << terminalSafe(disassembly.error) << "\n";
+            return 2;
+        }
+    }
+    RopResult gadgets;
+    if (gadgetsFlag) {
+        gadgets = findRopGadgets(backend.rawData(), backend.rawSize(), backend.parsed());
+        if (!gadgets.supported) {
+            err << "Gadget search is not supported for " << terminalSafe(backend.parsed().architecture) << ".\n";
+            return 2;
+        }
+    }
+    BinaryDiff diff;
+    if (!diffPath.isEmpty())
+        diff = diffBinaries(older.parsed(), backend.parsed(), older.rawData(), older.rawSize(),
+                            backend.rawData(), backend.rawSize());
+
     const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
                           || mode == "sections" || mode == "symbols" || mode == "strings"
+                          || gadgetsFlag || disassembly.lines.size() > 32 || diff.entries.size() > 32
                           || (hexFlag && hexLen > 512);
     const bool usePager = isTty && !noPager && (forcePager || largeOutput);
 
@@ -648,6 +853,12 @@ int runCli(int argc, char *argv[]) {
             root.insert("symbols", symbolsToJson(backend.parsed(), filterText));
         if (allFlag || explicitStrings || mode == "strings")
             root.insert("strings", stringsToJson(backend.parsed(), filterText));
+        if (!disasmExpr.isEmpty())
+            root.insert("disassembly", disassemblyToJson(disassembly));
+        if (gadgetsFlag)
+            root.insert("gadgets", gadgetsToJson(gadgets, filterText));
+        if (!diffPath.isEmpty())
+            root.insert("diff", diffToJson(diff, diffPath, target));
         bufOut << terminalSafeJson(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented)));
     } else if (hexFlag) {
         QString hexErr;
@@ -655,6 +866,13 @@ int runCli(int argc, char *argv[]) {
             err << terminalSafe(hexErr) << "\n";
             return 2;
         }
+    } else if (!disasmExpr.isEmpty() || gadgetsFlag || !diffPath.isEmpty()) {
+        if (!diffPath.isEmpty())
+            printDiff(bufOut, diff, diffPath, target, color);
+        if (!disasmExpr.isEmpty())
+            printDisassembly(bufOut, disassembly, color);
+        if (gadgetsFlag)
+            printGadgets(bufOut, gadgets, color, filterText);
     } else {
         const ParsedBinary p = terminalSafe(backend.parsed());
         const bool wantSections = (mode == "sections") || explicitSections;
@@ -700,7 +918,8 @@ bool shouldLaunchGui(int argc, char *argv[]) {
             break;
         if (arg == "--gui" || (i == 1 && arg == "open"))
             return true;
-        if (arg == "-f" || arg == "--filter" || arg == "--min" || arg == "--hex")
+        if (arg == "-f" || arg == "--filter" || arg == "--min" || arg == "--hex"
+            || arg == "--disasm" || arg == "--diff")
             ++i;
     }
     return false;
@@ -714,7 +933,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.5.0");
+    app.setApplicationVersion("0.6.0");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));
@@ -739,10 +958,11 @@ int main(int argc, char *argv[]) {
             }
             if (a == "--gui" || (i == 1 && a == "open"))
                 continue;
-            if (a == "-f" || a == "--filter" || a == "--min" || a == "--hex") {
+            if (a == "-f" || a == "--filter" || a == "--min" || a == "--hex"
+                || a == "--disasm" || a == "--diff") {
                 ++i; // its value is not the file to open
                 bool isLength = false;
-                if (a == "--hex" && i + 1 < args.size())
+                if ((a == "--hex" || a == "--disasm") && i + 1 < args.size())
                     args.at(i + 1).toULongLong(&isLength, 0);
                 if (isLength)
                     ++i;

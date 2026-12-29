@@ -32,8 +32,9 @@ build() {
         -fno-omit-frame-pointer \
         -DQT_NO_DEBUG \
         -I "$ROOT/src" $QT_INC \
-        "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/fuzz_parse.cpp" \
-        $QT_LIB -liberty -o "$BIN"
+        "$ROOT/src/binaryparser.cpp" "$ROOT/src/stringxrefs.cpp" "$ROOT/src/disassembler.cpp" \
+        "$ROOT/src/ropgadgets.cpp" "$ROOT/src/binarydiff.cpp" "$ROOT/fuzz/fuzz_parse.cpp" \
+        $QT_LIB -liberty -lcapstone -o "$BIN"
 }
 
 synth_seeds() {
@@ -43,8 +44,8 @@ synth_seeds() {
     echo "==> writing synthetic seeds"
     clang++ -std=c++17 -O1 -fPIC -DQT_NO_DEBUG \
         -I "$ROOT/src" -I "$ROOT/tests" $QT_INC \
-        "$ROOT/src/binaryparser.cpp" "$ROOT/fuzz/make_seeds.cpp" \
-        $QT_LIB -liberty -o "$OUT/make_seeds"
+        "$ROOT/src/binaryparser.cpp" "$ROOT/src/stringxrefs.cpp" "$ROOT/fuzz/make_seeds.cpp" \
+        $QT_LIB -liberty -lcapstone -o "$OUT/make_seeds"
     "$OUT/make_seeds" "$CORPUS"
 }
 

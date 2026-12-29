@@ -85,6 +85,9 @@ int main(int argc, char *argv[]) {
     synth::SectionlessOptions sectionless;
     bad += !writeSeed(dir, QStringLiteral("synth-elf64-nosections.so"),
                       synth::buildSectionlessElf64(sectionless));
+    sectionless.relocations = true;
+    sectionless.code = true;
+    bad += !writeSeed(dir, QStringLiteral("synth-elf64-code.so"), synth::buildSectionlessElf64(sectionless));
     sectionless.gnuHash = false;
     sectionless.sysvHash = true;
     sectionless.relocations = true;

@@ -9,7 +9,7 @@ _binview() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
 
-    opts='--json --sections --symbols --strings --all --filter --hex --min
+    opts='--json --sections --symbols --strings --all --disasm --gadgets --diff --filter --hex --min
           --no-pager --stdout --pager --no-color --version --help --gui'
 
     case "$prev" in
@@ -18,7 +18,7 @@ _binview() {
             COMPREPLY=($(compgen -W '3 4 6 8 10 12 16 20 24 32' -- "$cur"))
             return 0
             ;;
-        --filter | -f | --hex)
+        --filter | -f | --hex | --disasm)
             # Free text and addresses; nothing sensible to offer.
             return 0
             ;;

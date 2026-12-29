@@ -14,10 +14,14 @@ QMAKE_LFLAGS += -Wl,-z,relro,-z,now
 HEADERS += \
     src/binaryparser.h \
     src/backend.h \
+    src/binarydiff.h \
     src/filepicker.h \
+    src/disassembler.h \
     src/machinecode.h \
     src/offlinenetwork.h \
     src/ordinalnames.h \
+    src/riskyimports.h \
+    src/ropgadgets.h \
     src/portalfilepicker.h \
     src/terminaltext.h \
     src/theme.h \
@@ -26,6 +30,10 @@ HEADERS += \
 SOURCES += \
     src/main.cpp \
     src/binaryparser.cpp \
+    src/stringxrefs.cpp \
+    src/disassembler.cpp \
+    src/binarydiff.cpp \
+    src/ropgadgets.cpp \
     src/backend.cpp \
     src/portalfilepicker.cpp \
     src/theme.cpp \

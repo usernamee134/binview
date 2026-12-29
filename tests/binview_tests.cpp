@@ -17,6 +17,10 @@
 #include <thread>
 
 #include "backend.h"
+#include "binarydiff.h"
+#include "disassembler.h"
+#include "riskyimports.h"
+#include "ropgadgets.h"
 #include "binaryparser.h"
 #include "offlinenetwork.h"
 #include "synthetic_binaries.h"
@@ -1973,6 +1977,159 @@ private slots:
         Backend backend(nullptr, dir.filePath("recent.json"));
         QVERIFY(backend.openFile(dir.filePath("a ")));
         QCOMPARE(backend.rawSize(), static_cast<size_t>(200));
+    }
+
+    void linksImportsStringsAndCode() {
+        synth::SectionlessOptions opt;
+        opt.relocations = true;
+        opt.code = true;
+        QByteArray elf = synth::buildSectionlessElf64(opt);
+        auto parse = [&elf] {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+        };
+        auto stringNamed = [](const ParsedBinary &p, const QString &value) {
+            for (const auto &s : p.strings)
+                if (s.value == value)
+                    return s;
+            return ExtractedString{};
+        };
+        const ParsedBinary p = parse();
+        QCOMPARE(p.symbols.size(), 3);
+        QCOMPARE(p.symbols[0].gotAddress, uint64_t(0));
+        QCOMPARE(p.symbols[1].gotAddress, uint64_t(0x4003f0));
+        QCOMPARE(p.symbols[1].pltAddress, uint64_t(0x4003c0));
+        QCOMPARE(stringNamed(p, "puts").references, QVector<uint64_t>{0x4003a0});
+        QCOMPARE(stringNamed(p, "exported_fn").referenceCount, 0);
+
+        const Disassembler dis(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), p);
+        uint64_t address = 0;
+        QVERIFY(dis.resolve("__stack_chk_fail", &address));
+        QCOMPARE(address, uint64_t(0x4003c0));
+        QVERIFY(dis.resolve("0x4003A0", &address));
+        QCOMPARE(address, uint64_t(0x4003a0));
+        QVERIFY(!dis.resolve("nosuch", &address));
+        QVERIFY(!dis.resolve("", &address));
+        const Disassembly d = dis.disassemble(0x4003a0);
+        QVERIFY2(d.error.isEmpty(), qPrintable(d.error));
+        QCOMPARE(d.lines.size(), 3); // stops at ret
+        QCOMPARE(d.lines[0].comment, QString("\"puts\""));
+        QCOMPARE(d.lines[1].target, uint64_t(0x4003c0));
+        QCOMPARE(d.lines[1].comment, QString("__stack_chk_fail@plt"));
+        QCOMPARE(dis.disassemble(0x4003a0, 1).lines.size(), 1);
+        QVERIFY(!dis.disassemble(0x500000).error.isEmpty());
+
+        // mov esi, imm32 after a byte that only looks like a REX prefix.
+        const QByteArray mov = QByteArray::fromHex("48be8102400090909090");
+        std::memcpy(elf.data() + 0x3a0, mov.constData(), static_cast<size_t>(mov.size()));
+        QCOMPARE(stringNamed(parse(), "puts").references, QVector<uint64_t>{0x4003a1});
+
+        putU16(elf, 18, 183); // adrp x0, page ; add x0, x0, #0x281
+        putU32(elf, 0x3a0, 0x90000000u);
+        putU32(elf, 0x3a4, 0x91000000u | (0x281u << 10));
+        const ParsedBinary arm = parse();
+        QCOMPARE(stringNamed(arm, "puts").references, QVector<uint64_t>{0x4003a4});
+        QCOMPARE(Disassembler(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), arm)
+                     .disassemble(0x4003a0, 2).lines.last().comment, QString("\"puts\""));
+
+        putU16(elf, 18, 8); // MIPS
+        const ParsedBinary mips = parse();
+        QVERIFY(!Disassembler(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), mips)
+                     .disassemble(0x4003a0).error.isEmpty());
+    }
+
+    void marksRiskyImports() {
+        QVERIFY(!riskOfImport("gets").isEmpty());
+        QCOMPARE(riskOfImport("__isoc23_scanf"), riskOfImport("scanf"));
+        QVERIFY(riskOfImport("fgets").isEmpty());
+        QVERIFY(riskOfImport("puts").isEmpty());
+
+        QByteArray elf = synth::buildSectionlessElf64();
+        std::memcpy(elf.data() + 0x281, "gets", 4);
+        const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+        QCOMPARE(p.symbols[0].rawName, QString("gets"));
+        QVERIFY(!p.symbols[0].risk.isEmpty());
+        QVERIFY(std::any_of(p.findings.begin(), p.findings.end(),
+                            [](const TriageFinding &f) { return f.title == "Imports gets()"; }));
+    }
+
+    void disassemblyTabKeepsHistory() {
+        QTemporaryDir dir;
+        synth::SectionlessOptions opt;
+        opt.relocations = true;
+        opt.code = true;
+        QFile f(dir.filePath("code.elf"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(synth::buildSectionlessElf64(opt));
+        f.close();
+        Backend backend(nullptr, dir.filePath("recent.json"));
+        QVERIFY(!backend.disassemble("4003a0"));
+        QVERIFY(backend.openFile(f.fileName()));
+        QVERIFY(backend.disassemble("4003a0"));
+        QCOMPARE(backend.activeTab(), 5);
+        QVERIFY(!backend.canDisassembleBack());
+        QVERIFY(backend.disassemble("__stack_chk_fail"));
+        QVERIFY(backend.canDisassembleBack());
+        QVERIFY(!backend.disassemble("nosuch"));
+        backend.setMinStringLength(6); // the strings the comments point to are replaced
+        backend.disassembleBack();
+        QCOMPARE(backend.disassembly().size(), 3);
+        QVERIFY(!backend.canDisassembleBack());
+        QVERIFY(backend.reload());
+        QVERIFY(backend.disassembly().isEmpty());
+    }
+
+    void diffsBinaries() {
+        auto parse = [](const QByteArray &b) {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(b.constData()), b.size());
+        };
+        auto diff = [&](const QByteArray &a, const QByteArray &b) {
+            const BinaryDiff d = diffBinaries(parse(a), parse(b), reinterpret_cast<const uint8_t *>(a.constData()), a.size(),
+                                              reinterpret_cast<const uint8_t *>(b.constData()), b.size());
+            QStringList out;
+            for (const auto &e : d.entries)
+                out.append(QStringList{e.category, e.name, e.change, e.before, e.after}.join('|'));
+            return out;
+        };
+        const QByteArray before = synth::buildMachOWithSymbols();
+        QVERIFY(diff(before, before).isEmpty());
+        QByteArray after = before;
+        after.data()[0x420] = '\x90';                 // inside __text
+        after.replace("__stack_chk_fail", "__stack_chk_fxxl");
+        QCOMPARE(diff(before, after), (QStringList{
+            "Mitigation|Stack Canary|changed|Enabled|Not Found",
+            "Section|__text|changed|0x100 bytes, R-X|0x100 bytes, R-X, content differs",
+            "Symbol|___stack_chk_fail|removed|Import|",
+            "Symbol|___stack_chk_fxxl|added||Import"}));
+    }
+
+    void findsRopGadgets() {
+        QByteArray elf = synth::buildSectionlessElf64();
+        auto find = [&elf] {
+            const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+            QHash<QString, uint64_t> out;
+            for (const auto &g : findRopGadgets(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), p).gadgets)
+                out.insert(g.text, g.address);
+            return out;
+        };
+        // pop r15 ; ret hides pop rdi ; ret one byte in.
+        const QByteArray code = QByteArray::fromHex("415fc3" "eb005ec3" "0f05");
+        std::memcpy(elf.data() + 0x3a0, code.constData(), static_cast<size_t>(code.size()));
+        const auto gadgets = find();
+        QCOMPARE(gadgets.value("pop r15 ; ret"), uint64_t(0x4003a0));
+        QCOMPARE(gadgets.value("pop rdi ; ret"), uint64_t(0x4003a1));
+        QCOMPARE(gadgets.value("pop rsi ; ret"), uint64_t(0x4003a5));
+        QCOMPARE(gadgets.value("syscall"), uint64_t(0x4003a7));
+        for (auto it = gadgets.cbegin(); it != gadgets.cend(); ++it)
+            QVERIFY2(!it.key().contains("jmp 0x"), qPrintable(it.key())); // control never gets past it
+
+        putU16(elf, 18, 183);
+        putU32(elf, 0x3a0, 0xa8c17bfdu); // ldp x29, x30, [sp], #0x10
+        putU32(elf, 0x3a4, 0xd65f03c0u); // ret
+        QCOMPARE(find().value("ldp x29, x30, [sp], #0x10 ; ret"), uint64_t(0x4003a0));
+
+        putU16(elf, 18, 8); // MIPS
+        const ParsedBinary mips = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+        QVERIFY(!findRopGadgets(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), mips).supported);
     }
 
     void readsMachOSymbols_data() {

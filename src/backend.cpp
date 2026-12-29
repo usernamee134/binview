@@ -283,6 +283,7 @@ const uint8_t *Backend::rawData() const {
 }
 
 void Backend::unmapFile() {
+    clearDisassembly();
     m_reloadDebounce.stop();
     m_hexModel.setDataSource(nullptr, 0, nullptr);
     if (m_mapped && m_file.isOpen()) {
@@ -420,7 +421,7 @@ bool Backend::reload() {
 }
 
 void Backend::setActiveTab(int tab) {
-    const int clamped = std::clamp(tab, 0, 4);
+    const int clamped = std::clamp(tab, 0, 5);
     if (clamped != m_activeTab) {
         m_activeTab = clamped;
         emit activeTabChanged();
@@ -720,6 +721,9 @@ void Backend::rebuildFilteredSymbols() {
         map.insert("address", static_cast<qulonglong>(sym.address));
         map.insert("addressHex", sym.address != 0 ? formatHex64(sym.address) : QString("—"));
         map.insert("size", static_cast<qulonglong>(sym.size));
+        map.insert("gotHex", sym.gotAddress != 0 ? formatHex64(sym.gotAddress) : QString());
+        map.insert("pltHex", sym.pltAddress != 0 ? formatHex64(sym.pltAddress) : QString());
+        map.insert("risk", sym.risk);
         m_filteredSymbols.append(map);
         if (m_filteredSymbols.size() >= kMaxFilteredRows)
             break;
@@ -748,6 +752,7 @@ void Backend::setMinStringLength(int len) {
     m_minStringLength = clamped;
     if (const uint8_t *ptr = rawData(); ptr && m_mappedSize > 0) {
         m_parsed.strings = BinaryParser::extractStrings(ptr, m_mappedSize, m_parsed, m_minStringLength);
+        m_disassembler.reset(); // It refers to strings by index
     }
     // Not binaryChanged: the file is the same, and the views answer that signal
     // by dropping the hex selection.
@@ -772,11 +777,76 @@ void Backend::rebuildFilteredStrings() {
         map.insert("section", s.section.isEmpty() ? QString("—") : s.section);
         map.insert("encoding", s.encoding);
         map.insert("value", s.value);
+        QStringList references;
+        for (uint64_t from : s.references)
+            references.append(formatHex64(from));
+        map.insert("xrefs", references);
+        map.insert("xrefCount", s.referenceCount);
         m_filteredStrings.append(map);
         if (m_filteredStrings.size() >= kMaxFilteredRows)
             break;
     }
     emit stringsFilterChanged();
+}
+
+bool Backend::disassemble(const QString &expr) {
+    if (!m_parsed.valid)
+        return false;
+    uint64_t address = 0;
+    if (!disassembler().resolve(expr, &address)) {
+        setError(tr("No function or address: %1").arg(expr));
+        return false;
+    }
+    if (!m_disassembly.isEmpty() && address != m_disassemblyAddress) {
+        m_disassemblyHistory.append(m_disassemblyAddress);
+        if (m_disassemblyHistory.size() > 100)
+            m_disassemblyHistory.removeFirst();
+    }
+    showDisassembly(address);
+    setActiveTab(5);
+    return m_disassemblyError.isEmpty();
+}
+
+void Backend::disassembleBack() {
+    if (!m_disassemblyHistory.isEmpty())
+        showDisassembly(m_disassemblyHistory.takeLast());
+}
+
+const Disassembler &Backend::disassembler() {
+    if (!m_disassembler)
+        m_disassembler = std::make_unique<Disassembler>(rawData(), m_mappedSize, m_parsed);
+    return *m_disassembler;
+}
+
+void Backend::showDisassembly(uint64_t address) {
+    const Disassembly d = disassembler().disassemble(address);
+    m_disassemblyAddress = address;
+    m_disassemblyTitle = d.title;
+    m_disassemblyError = d.error;
+    m_disassembly.clear();
+    for (const auto &line : d.lines) {
+        m_disassembly.append(QVariantMap{
+            {"address", static_cast<qulonglong>(line.address)},
+            {"addressHex", formatHex64(line.address)},
+            {"bytes", QString::fromLatin1(line.bytes.toHex(' '))},
+            {"text", line.text},
+            {"label", line.label},
+            {"comment", line.comment},
+            {"targetHex", line.target != 0 ? formatHex64(line.target) : QString()}});
+    }
+    emit disassemblyChanged();
+}
+
+void Backend::clearDisassembly() {
+    m_disassembler.reset(); // It points into the file and the parse result
+    if (m_disassemblyTitle.isEmpty())
+        return;
+    m_disassembly.clear();
+    m_disassemblyTitle.clear();
+    m_disassemblyError.clear();
+    m_disassemblyAddress = 0;
+    m_disassemblyHistory.clear();
+    emit disassemblyChanged();
 }
 
 QVariantMap Backend::summary() const {

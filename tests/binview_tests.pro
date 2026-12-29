@@ -6,5 +6,5 @@ TEMPLATE = app
 INCLUDEPATH += ../src
 
 HEADERS += ../src/binaryparser.h ../src/backend.h ../src/filepicker.h ../src/offlinenetwork.h ../src/ordinalnames.h ../src/terminaltext.h ../src/theme.h ../src/translator.h
-SOURCES += binview_tests.cpp ../src/binaryparser.cpp ../src/backend.cpp ../src/theme.cpp ../src/translator.cpp
+SOURCES += binview_tests.cpp ../src/binaryparser.cpp ../src/stringxrefs.cpp ../src/disassembler.cpp ../src/binarydiff.cpp ../src/ropgadgets.cpp ../src/backend.cpp ../src/theme.cpp ../src/translator.cpp
 LIBS += -liberty -lcapstone

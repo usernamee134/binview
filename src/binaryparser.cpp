@@ -1,5 +1,6 @@
 #include "binaryparser.h"
 #include "ordinalnames.h"
+#include "riskyimports.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -437,6 +438,7 @@ constexpr uint16_t kPnXnum = 0xffff;
 constexpr uint32_t kShtSymtabShndx = 18;
 
 constexpr uint64_t kDtPltrelsz = 2;
+constexpr uint64_t kDtPltgot = 3;
 constexpr uint64_t kDtHash = 4;
 constexpr uint64_t kDtStrtab = 5;
 constexpr uint64_t kDtSymtab = 6;
@@ -543,6 +545,131 @@ uint64_t countDynamicSymbols(const ByteReader &r, bool is64, uint16_t machine,
     scanRelocations(kDtRel, kDtRelsz, false);
     scanRelocations(kDtJmprel, kDtPltrelsz, dyn.value(kDtPltrel, 0) == kDtRela);
     return count;
+}
+
+// Finds the stubs that jump through a known GOT slot. Going by the jump and not
+// by the layout of .plt covers lazy, IBT (.plt.sec) and BIND_NOW (.plt.got)
+// stubs alike.
+void findPltStubs(const ByteReader &r, uint64_t offset, uint64_t size, uint64_t address, uint16_t machine,
+                  uint64_t gotBase, bool alignedOnly, const QHash<uint64_t, int> &gotSlots, ParsedBinary &out) {
+    const uint8_t *code = r.raw() + offset;
+    auto le32 = [code](uint64_t at) {
+        return static_cast<uint32_t>(code[at]) | (static_cast<uint32_t>(code[at + 1]) << 8)
+             | (static_cast<uint32_t>(code[at + 2]) << 16) | (static_cast<uint32_t>(code[at + 3]) << 24);
+    };
+    auto record = [&](uint64_t slot, uint64_t start) {
+        const auto it = gotSlots.constFind(slot);
+        if (it != gotSlots.constEnd() && out.symbols[*it].pltAddress == 0
+            && (!alignedOnly || (address + start) % 8 == 0))
+            out.symbols[*it].pltAddress = address + start;
+    };
+
+    if (machine == 62 || machine == 3) {
+        for (uint64_t i = 0; i + 6 <= size; ++i) {
+            if (code[i] != 0xff || (code[i + 1] != 0x25 && code[i + 1] != 0xa3))
+                continue;
+            const uint64_t disp = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(le32(i + 2))));
+            uint64_t slot = 0;
+            if (machine == 62) {
+                if (code[i + 1] != 0x25)
+                    continue;
+                slot = address + i + 6 + disp;                  // jmp [rip + disp]
+            } else {
+                slot = (code[i + 1] == 0x25 ? disp : gotBase + disp) & 0xffffffffu; // jmp [abs], jmp [ebx + disp]
+            }
+            uint64_t start = i;
+            if (start >= 1 && code[start - 1] == 0xf2) // bnd
+                --start;
+            if (start >= 4 && (le32(start - 4) == 0xfa1e0ff3u || le32(start - 4) == 0xfb1e0ff3u)) // endbr
+                start -= 4;
+            record(slot, start);
+        }
+    } else if (machine == 183) {
+        for (uint64_t i = (4 - address % 4) % 4; i + 8 <= size; i += 4) {
+            const uint32_t adrp = le32(i), ldr = le32(i + 4);
+            if ((adrp & 0x9f00001fu) != 0x90000010u || (ldr & 0xffc003ffu) != 0xf9400211u)
+                continue; // adrp x16, page ; ldr x17, [x16, #offset]
+            uint64_t pages = (static_cast<uint64_t>((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+            pages = (pages ^ 0x100000) - 0x100000; // sign-extend 21 bits
+            const uint64_t slot = ((address + i) & ~0xfffULL) + pages * 4096 + ((ldr >> 10) & 0xfff) * 8;
+            record(slot, i >= 4 && le32(i - 4) == 0xd503245fu ? i - 4 : i); // bti c
+        }
+    }
+}
+
+// Tells each import where its address ends up (GOT) and where to call it (PLT).
+template <typename Locate>
+void resolveGotAndPlt(const ByteReader &r, bool is64, bool isLe, uint16_t machine,
+                      const QHash<uint64_t, uint64_t> &dyn, const QHash<uint64_t, int> &symbolAt,
+                      Locate locate, ParsedBinary &out) {
+    uint32_t jumpSlot = 0, globDat = 0;
+    switch (machine) {
+    case 3: case 62: jumpSlot = 7; globDat = 6; break;
+    case 40: jumpSlot = 22; globDat = 21; break;
+    case 183: jumpSlot = 1026; globDat = 1025; break;
+    case 243: jumpSlot = globDat = 5; break; // GOT entries share R_RISCV_64 with plain pointers
+    default: return;
+    }
+
+    QHash<uint64_t, int> gotSlots;
+    auto readTable = [&](uint64_t addrTag, uint64_t sizeTag, bool rela) {
+        uint64_t offset = 0, avail = 0;
+        const uint64_t declared = dyn.value(sizeTag, 0);
+        if (declared == 0 || !dyn.contains(addrTag) || !locate(dyn.value(addrTag), &offset, &avail))
+            return;
+        const uint64_t word = is64 ? 8 : 4;
+        const uint64_t entry = word * (rela ? 3 : 2);
+        const uint64_t entries = std::min(declared, avail) / entry;
+        for (uint64_t i = 0; i < entries; ++i) {
+            uint64_t slot = 0, index = 0;
+            uint32_t type = 0;
+            if (is64) {
+                uint64_t info = 0;
+                r.u64(offset + i * entry, &slot);
+                r.u64(offset + i * entry + 8, &info);
+                index = info >> 32;
+                type = static_cast<uint32_t>(info);
+            } else {
+                uint32_t slot32 = 0, info = 0;
+                r.u32(offset + i * entry, &slot32);
+                r.u32(offset + i * entry + 4, &info);
+                slot = slot32;
+                index = info >> 8;
+                type = info & 0xff;
+            }
+            if (type != jumpSlot && type != globDat)
+                continue;
+            const auto it = symbolAt.constFind(index);
+            if (it == symbolAt.constEnd() || out.symbols[*it].kind != QLatin1String("Import"))
+                continue;
+            gotSlots.insert(slot, *it);
+            // A function can have both; calls go through the jump slot.
+            if (out.symbols[*it].gotAddress == 0 || type == jumpSlot)
+                out.symbols[*it].gotAddress = slot;
+        }
+    };
+    readTable(kDtRela, kDtRelasz, true);
+    readTable(kDtRel, kDtRelsz, false);
+    readTable(kDtJmprel, kDtPltrelsz, dyn.value(kDtPltrel, 0) == kDtRela);
+    if (gotSlots.isEmpty() || !isLe)
+        return;
+
+    uint64_t scanned = 0;
+    auto scan = [&](uint64_t offset, uint64_t size, uint64_t address, bool alignedOnly) {
+        // Headers may claim the same bytes any number of times.
+        if (size == 0 || !r.inRange(offset, size) || size > r.size() - scanned)
+            return;
+        scanned += size;
+        findPltStubs(r, offset, size, address, machine, out.gotBase, alignedOnly, gotSlots, out);
+    };
+    for (const auto &sec : out.sections)
+        if (sec.executable && sec.name.startsWith(QLatin1String(".plt")))
+            scan(sec.fileOffset, sec.fileSize, sec.virtualAddress, false);
+    if (out.sections.isEmpty()) {
+        for (const auto &seg : out.segments)
+            if (seg.executable && seg.type == QLatin1String("PT_LOAD"))
+                scan(seg.fileOffset, seg.fileSize, seg.virtualAddress, true);
+    }
 }
 
 void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
@@ -984,7 +1111,9 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     bool hasCanary = false;
     bool hasFortify = false;
     bool sawSymbolTable = false;
-    QSet<QString> seenSymbols;
+    QHash<QString, int> seenSymbols;
+    // Relocations name a dynamic symbol by its index in the table.
+    QHash<uint64_t, int> dynamicSymbolAt;
     uint64_t symbolBudget = kMaxSymbolsPerFile;
     uint64_t nameByteBudget = kMaxSymbolNameBytes;
     uint64_t demangledByteBudget = kMaxSymbolNameBytes;
@@ -1113,8 +1242,11 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
             }
 
             const QString dedupKey = sym.kind + ":" + sym.rawName + ":" + QString::number(sym.address);
-            if (!seenSymbols.contains(dedupKey)) {
-                seenSymbols.insert(dedupKey);
+            const auto known = seenSymbols.constFind(dedupKey);
+            if (table.isDyn)
+                dynamicSymbolAt.insert(i, known != seenSymbols.constEnd() ? *known : static_cast<int>(out.symbols.size()));
+            if (known == seenSymbols.constEnd()) {
+                seenSymbols.insert(dedupKey, static_cast<int>(out.symbols.size()));
                 sym.name = demangleWithin(rawName, &demangledByteBudget);
                 out.symbols.append(sym);
             }
@@ -1174,6 +1306,10 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 readSymbols(table);
         }
     }
+
+    out.gotBase = dynValues.value(kDtPltgot, 0);
+    if (!dynamicSymbolAt.isEmpty())
+        resolveGotAndPlt(r, is64, isLe, eMachine, dynValues, dynamicSymbolAt, locateAddress, out);
 
     if (eType == 1)
         out.fileType = "Relocatable Object";
@@ -2823,6 +2959,34 @@ void buildDefensiveTriage(ParsedBinary &out) {
     }
 }
 
+void markRiskyImports(ParsedBinary &out) {
+    const bool isMachO = out.format.startsWith(QLatin1String("Mach-O"));
+    QStringList names;
+    for (auto &sym : out.symbols) {
+        if (sym.kind != QLatin1String("Import"))
+            continue;
+        const QString name = isMachO ? withoutMachOUnderscore(sym.rawName) : sym.rawName;
+        sym.risk = riskOfImport(name);
+        if (!sym.risk.isEmpty() && !names.contains(name) && names.size() < 64)
+            names.append(name);
+    }
+    if (names.contains(QLatin1String("gets"))) {
+        out.findings.append({"warn", "Imports gets()",
+                             "gets() has no way to limit its input; any long line overflows the buffer."});
+    }
+    if (!names.isEmpty()) {
+        out.findings.append({"info", QString("Imports worth checking: %1").arg(names.size()),
+                             names.join(", ") + ". Not a bug by itself; look at how they are called."});
+    }
+    for (const auto &s : out.strings) {
+        if (s.value == QLatin1String("/bin/sh") && s.virtualAddress != 0) {
+            out.findings.append({"info", "Contains \"/bin/sh\"",
+                                 QString("At 0x%1.").arg(s.virtualAddress, 0, 16)});
+            break;
+        }
+    }
+}
+
 } // namespace
 
 QString BinarySection::permissions() const {
@@ -2991,6 +3155,7 @@ QVector<ExtractedString> BinaryParser::extractStrings(const uint8_t *data, size_
     std::sort(result.begin(), result.end(), [](const ExtractedString &a, const ExtractedString &b) {
         return a.fileOffset < b.fileOffset;
     });
+    linkStringReferences(data, size, meta, result);
     return result;
 }
 
@@ -3068,6 +3233,7 @@ ParsedBinary BinaryParser::parseMemory(const uint8_t *data, size_t size,
     // in the findings list rather than the last: everything the triage pass has
     // to say about a packed file is a consequence of it being packed.
     detectToolchain(data, size, out);
+    markRiskyImports(out);
     buildDefensiveTriage(out);
     return out;
 }

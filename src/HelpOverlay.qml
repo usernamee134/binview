@@ -59,7 +59,7 @@ Rectangle {
             Repeater {
                 model: [
                     { key: "Ctrl + O", desc: qsTr("Open binary file") },
-                    { key: "1 – 5", desc: qsTr("Switch tabs (Overview / Sections / Symbols / Strings / Hex)") },
+                    { key: "1 – 6", desc: qsTr("Switch tabs (Overview / Sections / Symbols / Strings / Hex / Disasm)") },
                     { key: "Ctrl + G", desc: qsTr("Jump to offset or virtual address") },
                     { key: "Ctrl + F", desc: qsTr("Search hex bytes or text in Hex view") },
                     { key: "R", desc: qsTr("Reload current file") },

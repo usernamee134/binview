@@ -79,6 +79,15 @@ ColumnLayout {
             required property var modelData
             required property int index
 
+            property string pltGotText: {
+                var parts = []
+                if (modelData.pltHex)
+                    parts.push("PLT " + modelData.pltHex)
+                if (modelData.gotHex)
+                    parts.push("GOT " + modelData.gotHex)
+                return parts.join("  ")
+            }
+
             width: ListView.view.width
             height: 34
             color: (index % 2 === 0) ? "#111116" : "#14141a"
@@ -87,7 +96,7 @@ ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 16
-                spacing: 10
+                spacing: 8
 
                 Rectangle {
                     Layout.preferredWidth: 64
@@ -109,6 +118,7 @@ ColumnLayout {
                 Label {
                     textFormat: Text.PlainText
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 80
                     text: modelData.name
                     font.pixelSize: 12
                     font.family: "monospace"
@@ -116,9 +126,38 @@ ColumnLayout {
                     elide: Text.ElideRight
                 }
 
+                Rectangle {
+                    visible: Boolean(modelData.risk)
+                    radius: Math.min(3, theme.radius)
+                    color: "#2d2414"
+                    border.width: 1
+                    border.color: "#5a421e"
+                    implicitWidth: riskLabel.implicitWidth + 10
+                    implicitHeight: 20
+
+                    Label {
+                        textFormat: Text.PlainText
+                        id: riskLabel
+                        anchors.centerIn: parent
+                        text: modelData.risk || ""
+                        font.pixelSize: 10
+                        font.bold: true
+                        color: "#ffb84d"
+                    }
+                }
+
                 Label {
                     textFormat: Text.PlainText
-                    Layout.preferredWidth: 160
+                    visible: pltGotText !== ""
+                    text: pltGotText
+                    font.pixelSize: 10
+                    font.family: "monospace"
+                    color: "#8fa8c8"
+                }
+
+                Label {
+                    textFormat: Text.PlainText
+                    Layout.preferredWidth: 140
                     text: modelData.library !== "" ? modelData.library : modelData.section
                     font.pixelSize: 11
                     font.family: "monospace"
@@ -128,7 +167,7 @@ ColumnLayout {
 
                 Label {
                     textFormat: Text.PlainText
-                    Layout.preferredWidth: 74
+                    Layout.preferredWidth: 64
                     text: modelData.type
                     font.pixelSize: 11
                     font.family: "monospace"
@@ -137,7 +176,7 @@ ColumnLayout {
 
                 Label {
                     textFormat: Text.PlainText
-                    Layout.preferredWidth: 130
+                    Layout.preferredWidth: 120
                     text: modelData.addressHex
                     font.pixelSize: 12
                     font.family: "monospace"
@@ -157,6 +196,15 @@ ColumnLayout {
                     font.pixelSize: 10
                     enabled: Number(modelData.address) > 0
                     onClicked: backend.jumpToAddress(modelData.addressHex)
+                }
+
+                ToolButton {
+                    text: "Code →"
+                    implicitHeight: 26
+                    font.pixelSize: 10
+                    enabled: Boolean(modelData.pltHex)
+                          || (modelData.type === "FUNC" && Boolean(modelData.addressHex) && modelData.addressHex !== "—")
+                    onClicked: backend.disassemble(modelData.pltHex || modelData.addressHex)
                 }
             }
         }

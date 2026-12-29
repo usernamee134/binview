@@ -44,6 +44,9 @@ struct BinarySymbol {
     QString section;
     uint64_t address = 0;
     uint64_t size = 0;
+    uint64_t gotAddress = 0;   // ELF import: the GOT slot the loader fills in
+    uint64_t pltAddress = 0;   // ELF import: the stub that jumps through it
+    QString risk;              // Why this import deserves a look, else empty
 };
 
 struct ExtractedString {
@@ -52,6 +55,8 @@ struct ExtractedString {
     QString section;
     QString encoding; // "ASCII" or "UTF-16LE"
     QString value;
+    QVector<uint64_t> references; // Code that uses it, the first few
+    int referenceCount = 0;       // All of it
 };
 
 struct MitigationItem {
@@ -84,6 +89,7 @@ struct ParsedBinary {
     QString endianness;   // "Little-Endian" / "Big-Endian"
     uint64_t entryPoint = 0;
     uint64_t imageBase = 0;
+    uint64_t gotBase = 0; // ELF DT_PLTGOT, which 32-bit PIC code addresses data from
     QString interpreter;  // ELF PT_INTERP
     QString subsystem;    // PE subsystem
     QString buildId;      // ELF NT_GNU_BUILD_ID hex
@@ -123,4 +129,6 @@ public:
                                                    const ParsedBinary &meta,
                                                    int minLength = 4,
                                                    int maxStrings = 30000);
+    static void linkStringReferences(const uint8_t *data, size_t size, const ParsedBinary &meta,
+                                     QVector<ExtractedString> &strings);
 };

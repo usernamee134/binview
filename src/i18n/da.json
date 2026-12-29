@@ -9,6 +9,7 @@
   "Symbols": "Symboler",
   "Strings": "Strenge",
   "Hex": "Hex",
+  "Disasm": "Disasm",
   "Drop a binary here or press Ctrl+O": "Slip en binær fil her eller tryk Ctrl+O",
   "Open Binary": "Åbn fil",
   "Recent files": "Seneste filer",
@@ -53,7 +54,7 @@
   "Copy Python": "Python",
   "Keyboard Shortcuts": "Genvejstaster",
   "Open binary file": "Åbn binær fil",
-  "Switch tabs (Overview / Sections / Symbols / Strings / Hex)": "Skift fane (Oversigt / Sektioner / Symboler / Strenge / Hex)",
+  "Switch tabs (Overview / Sections / Symbols / Strings / Hex / Disasm)": "Skift fane (Oversigt / Sektioner / Symboler / Strenge / Hex / Disasm)",
   "Jump to offset or virtual address": "Hop til offset eller virtuel adresse",
   "Reload current file": "Genindlæs aktuel fil",
   "Copy JSON summary": "Kopiér JSON-oversigt",
@@ -91,5 +92,15 @@
   "Session D-Bus is not available for opening files.": "Sessionens D-Bus er ikke tilgængelig til at åbne filer.",
   "Supports ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O, and raw binaries natively": "Understøtter ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O og rå filer direkte",
   "Toolchain": "Værktøjskæde",
-  "xdg-desktop-portal FileChooser is unavailable.": "FileChooser fra xdg-desktop-portal er ikke tilgængelig."
+  "xdg-desktop-portal FileChooser is unavailable.": "FileChooser fra xdg-desktop-portal er ikke tilgængelig.",
+  "Back": "Tilbage",
+  "Go": "Gå til",
+  "No function or address: %1": "Ingen funktion eller adresse: %1",
+  "Function name or address": "Funktionsnavn eller adresse",
+  "Entry point": "Indgangspunkt",
+  "Address": "Adresse",
+  "Bytes": "Bytes",
+  "Instruction": "Instruktion",
+  "Comment": "Kommentar",
+  "Refs: %1": "Referencer: %1"
 }

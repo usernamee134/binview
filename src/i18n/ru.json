@@ -9,6 +9,7 @@
   "Symbols": "Символы",
   "Strings": "Строки",
   "Hex": "Hex",
+  "Disasm": "Дизасм",
   "Drop a binary here or press Ctrl+O": "Перетащите бинарник сюда или нажмите Ctrl+O",
   "Open Binary": "Открыть файл",
   "Recent files": "Недавние файлы",
@@ -53,7 +54,7 @@
   "Copy Python": "Python",
   "Keyboard Shortcuts": "Горячие клавиши",
   "Open binary file": "Открыть бинарный файл",
-  "Switch tabs (Overview / Sections / Symbols / Strings / Hex)": "Переключить вкладку (Обзор / Секции / Символы / Строки / Hex)",
+  "Switch tabs (Overview / Sections / Symbols / Strings / Hex / Disasm)": "Переключить вкладку (Обзор / Секции / Символы / Строки / Hex / Дизасм)",
   "Jump to offset or virtual address": "Перейти по смещению или VA",
   "Reload current file": "Перезагрузить текущий файл",
   "Copy JSON summary": "Скопировать JSON-отчёт",
@@ -91,5 +92,15 @@
   "Session D-Bus is not available for opening files.": "Сессионный D-Bus недоступен, открыть файл нельзя.",
   "Supports ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O, and raw binaries natively": "Нативный разбор ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O и любых других файлов",
   "Toolchain": "Тулчейн",
-  "xdg-desktop-portal FileChooser is unavailable.": "FileChooser из xdg-desktop-portal недоступен."
+  "xdg-desktop-portal FileChooser is unavailable.": "FileChooser из xdg-desktop-portal недоступен.",
+  "Back": "Назад",
+  "Go": "Перейти",
+  "No function or address: %1": "Нет такой функции или адреса: %1",
+  "Function name or address": "Имя функции или адрес",
+  "Entry point": "Точка входа",
+  "Address": "Адрес",
+  "Bytes": "Байты",
+  "Instruction": "Инструкция",
+  "Comment": "Комментарий",
+  "Refs: %1": "Ссылки: %1"
 }

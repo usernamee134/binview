@@ -29,13 +29,18 @@ ApplicationWindow {
     Shortcut { sequence: "3"; context: Qt.ApplicationShortcut; enabled: backend.loaded; onActivated: backend.activeTab = 2 }
     Shortcut { sequence: "4"; context: Qt.ApplicationShortcut; enabled: backend.loaded; onActivated: backend.activeTab = 3 }
     Shortcut { sequence: "5"; context: Qt.ApplicationShortcut; enabled: backend.loaded; onActivated: backend.activeTab = 4 }
+    Shortcut { sequence: "6"; context: Qt.ApplicationShortcut; enabled: backend.loaded; onActivated: backend.activeTab = 5 }
     Shortcut {
         sequence: "Ctrl+G"
         context: Qt.ApplicationShortcut
         enabled: backend.loaded
         onActivated: {
-            backend.activeTab = 4
-            hexPane.focusGoto()
+            if (backend.activeTab === 5) {
+                disasmPane.focusAddress()
+            } else {
+                backend.activeTab = 4
+                hexPane.focusGoto()
+            }
         }
     }
     Shortcut {
@@ -200,7 +205,8 @@ ApplicationWindow {
                             { idx: 1, label: "2 " + qsTr("Sections") + " (" + backend.sections.length + ")" },
                             { idx: 2, label: "3 " + qsTr("Symbols") + " (" + backend.totalSymbolCount + ")" },
                             { idx: 3, label: "4 " + qsTr("Strings") + " (" + backend.totalStringCount + ")" },
-                            { idx: 4, label: "5 " + qsTr("Hex") }
+                            { idx: 4, label: "5 " + qsTr("Hex") },
+                            { idx: 5, label: "6 " + qsTr("Disasm") }
                         ]
                         delegate: Button {
                             required property var modelData
@@ -412,6 +418,7 @@ ApplicationWindow {
                 SymbolsPane {}
                 StringsPane {}
                 HexPane { id: hexPane }
+                DisasmPane { id: disasmPane }
             }
         }
 

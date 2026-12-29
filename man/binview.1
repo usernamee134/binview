@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.5.0" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.6.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -47,16 +47,36 @@ is given too. Paged in a terminal.
 Print only the section and segment tables.
 .TP
 .B \-\-symbols
-Print the full demangled import, export and symbol tables.
+Print the full demangled import, export and symbol tables. An ELF import also
+shows its PLT stub and GOT slot, and functions that are often misused are
+marked with the reason.
 .TP
 .B \-\-strings
-Print extracted ASCII and UTF\-16LE strings.
+Print extracted ASCII and UTF\-16LE strings, each followed by the addresses of
+the code that uses it (x86, x86\-64 and ARM64). Strings reached through a table
+of pointers show no user.
 .TP
 .B \-\-all
 Print the full report together with all symbols and all strings.
 .TP
+.BI \-\-disasm " function|address " [ n ]
+Disassemble a function, or
+.I n
+instructions, with calls, imports and strings named next to the code. A name
+that is also a hexadecimal number is taken as a name; write 0x before an
+address to be sure. x86, x86\-64 and ARM64 only.
+.TP
+.B \-\-gadgets
+List unique ROP gadgets of up to six instructions. x86, x86\-64 and ARM64 only.
+.TP
+.BI \-\-diff " file"
+Show what changed since
+.IR file ,
+the older version: mitigations, libraries, sections and symbols. Moved
+addresses alone are not reported.
+.TP
 .BR \-f ", " \-\-filter " " \fItext\fR
-Restrict symbols or strings to those containing
+Restrict symbols, strings or gadgets to those containing
 .IR text ,
 case\-insensitively.
 .TP
@@ -146,6 +166,23 @@ Sixty\-four bytes at a virtual address, straight to the terminal:
 .RS
 .EX
 binview \-\-hex 1000 0x40 \-P ./target
+.EE
+.RE
+.PP
+The code that prints an error message, found through the message:
+.PP
+.RS
+.EX
+binview \-\-strings \-\-filter wrong ./crackme
+binview \-\-disasm 0x4011fc 20 ./crackme
+.EE
+.RE
+.PP
+Gadgets that load the first argument:
+.PP
+.RS
+.EX
+binview \-\-gadgets \-\-filter "pop rdi" /usr/lib/libc.so.6
 .EE
 .RE
 .PP

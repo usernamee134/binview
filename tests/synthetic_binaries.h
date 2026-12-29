@@ -882,6 +882,7 @@ struct SectionlessOptions {
     bool relocations = false;
     uint32_t relocatedSymbol = 2;
     bool unterminatedChain = false;
+    bool code = false; // a function at 0x3a0 that passes "puts" to __stack_chk_fail@plt
 };
 
 inline QByteArray buildSectionlessElf64(const SectionlessOptions &opt = {}) {
@@ -950,7 +951,14 @@ inline QByteArray buildSectionlessElf64(const SectionlessOptions &opt = {}) {
         addDynamic(23, base + rela);
         addDynamic(2, 24);
         addDynamic(20, 7);
+        putU64(e, rela, base + 0x3f0); // the GOT slot
         putU64(e, rela + 8, (static_cast<uint64_t>(opt.relocatedSymbol) << 32) | 7);
+    }
+    if (opt.code) {
+        const QByteArray body = QByteArray::fromHex("488d3dda feffff" "e814000000" "c3");
+        std::memcpy(e.data() + 0x3a0, body.constData(), static_cast<size_t>(body.size()));
+        const QByteArray stub = QByteArray::fromHex("f30f1efa" "ff2526000000");
+        std::memcpy(e.data() + 0x3c0, stub.constData(), static_cast<size_t>(stub.size()));
     }
     return e;
 }

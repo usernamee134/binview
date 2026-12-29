@@ -109,6 +109,9 @@ ColumnLayout {
             required property var modelData
             required property int index
 
+            property var xrefs: modelData.xrefs || []
+            property bool hasXrefs: xrefs.length > 0
+
             width: ListView.view.width
             height: 34
             color: (index % 2 === 0) ? "#111116" : "#14141a"
@@ -160,6 +163,34 @@ ColumnLayout {
                     font.family: "monospace"
                     color: "#ededf5"
                     elide: Text.ElideRight
+                }
+
+                Rectangle {
+                    visible: hasXrefs
+                    radius: Math.min(3, theme.radius)
+                    color: "#1c2432"
+                    border.width: 1
+                    border.color: "#2c3a50"
+                    implicitWidth: xrefLabel.implicitWidth + 10
+                    implicitHeight: 20
+
+                    Label {
+                        textFormat: Text.PlainText
+                        id: xrefLabel
+                        anchors.centerIn: parent
+                        text: qsTr("Refs: %1").arg(modelData.xrefCount)
+                        font.pixelSize: 10
+                        font.family: "monospace"
+                        color: "#8cb8ff"
+                    }
+                }
+
+                ToolButton {
+                    visible: hasXrefs
+                    text: "Code →"
+                    implicitHeight: 26
+                    font.pixelSize: 10
+                    onClicked: backend.disassemble(xrefs[0])
                 }
 
                 ToolButton {

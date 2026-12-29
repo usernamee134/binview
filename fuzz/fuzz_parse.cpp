@@ -1,12 +1,15 @@
 // libFuzzer harness for BinaryParser::parseMemory.
 //
-// Build and run it with ./bin/fuzz. The parser is the only code in binview
-// that reads attacker-controlled bytes, so this covers the whole attack
-// surface of the tool: every ELF, PE and Mach-O header field, the section
+// Build and run it with ./bin/fuzz. The parser and what works on its result, the
+// disassembler, gadget search and diff, are the only code in binview that reads
+// attacker-controlled bytes, so this covers the whole attack surface of the tool: every ELF, PE and Mach-O header field, the section
 // and symbol tables, the ELF notes, the PE import/export directories and
 // the Mach-O load command chain.
 
 #include "binaryparser.h"
+#include "binarydiff.h"
+#include "disassembler.h"
+#include "ropgadgets.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -40,6 +43,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     const int segLimit = std::min<int>(static_cast<int>(p.segments.size()), 64);
     for (int i = 0; i < segLimit; ++i)
         (void)p.segments.at(i).permissions();
+
+    // These decode code found through the same untrusted headers.
+    const Disassembler disassembler(data, size, p);
+    (void)disassembler.disassemble(p.entryPoint, 64);
+    if (!p.symbols.isEmpty())
+        (void)disassembler.disassemble(p.symbols.last().address);
+    if (size <= 4096)
+        (void)findRopGadgets(data, size, p, 4);
+    (void)diffBinaries(p, p, data, size, data, size);
 
     return 0;
 }
