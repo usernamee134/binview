@@ -42,6 +42,7 @@ ColumnLayout {
                         border.color: parent.active ? theme.accent : "#323240"
                     }
                     contentItem: Label {
+                        textFormat: Text.PlainText
                         text: parent.text
                         font.pixelSize: 11
                         font.bold: parent.active
@@ -54,6 +55,7 @@ ColumnLayout {
             }
 
             Label {
+                textFormat: Text.PlainText
                 text: qsTr("Min len:")
                 font.pixelSize: 11
                 color: "#8f8fa0"
@@ -75,6 +77,7 @@ ColumnLayout {
                         border.color: parent.active ? theme.accent : "#323240"
                     }
                     contentItem: Label {
+                        textFormat: Text.PlainText
                         text: parent.text
                         font.pixelSize: 11
                         font.bold: parent.active
@@ -87,6 +90,7 @@ ColumnLayout {
             }
 
             Label {
+                textFormat: Text.PlainText
                 text: backend.filteredStrings.length + " / " + backend.totalStringCount
                 font.pixelSize: 11
                 font.family: "monospace"
@@ -116,6 +120,7 @@ ColumnLayout {
                 spacing: 10
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 96
                     text: modelData.offsetHex
                     font.pixelSize: 11
@@ -124,6 +129,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 96
                     text: modelData.section
                     font.pixelSize: 11
@@ -138,6 +144,7 @@ ColumnLayout {
                     radius: Math.min(3, theme.radius)
                     color: modelData.encoding === "UTF-16LE" ? "#292238" : "#22242d"
                     Label {
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: modelData.encoding
                         font.pixelSize: 9
@@ -146,6 +153,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: modelData.value
                     font.pixelSize: 12

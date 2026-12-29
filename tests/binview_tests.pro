@@ -1,10 +1,10 @@
-QT += core gui quick quickcontrols2 testlib dbus
+QT += core gui network qml quick quickcontrols2 testlib dbus
 CONFIG += c++17 testcase
 TARGET = binview_tests
 TEMPLATE = app
 
 INCLUDEPATH += ../src
 
-HEADERS += ../src/binaryparser.h ../src/backend.h ../src/filepicker.h ../src/theme.h ../src/translator.h
+HEADERS += ../src/binaryparser.h ../src/backend.h ../src/filepicker.h ../src/offlinenetwork.h ../src/terminaltext.h ../src/theme.h ../src/translator.h
 SOURCES += binview_tests.cpp ../src/binaryparser.cpp ../src/backend.cpp ../src/theme.cpp ../src/translator.cpp
 LIBS += -liberty

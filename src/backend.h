@@ -79,8 +79,14 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY feedbackChanged)
 
 public:
+    // Files up to this size are read into memory instead of being mapped.
+    static constexpr qint64 kMaxBufferedBytes = 512LL * 1024 * 1024;
+
     explicit Backend(FilePicker *picker = nullptr, const QString &recentPath = {}, QObject *parent = nullptr);
     ~Backend() override;
+
+    // The recent-file list belongs to the GUI; one-shot CLI runs turn this off.
+    void setRecordsRecentFiles(bool on) { m_recordsRecentFiles = on; }
 
     bool loaded() const { return m_parsed.valid; }
     QVariantMap summary() const;
@@ -155,10 +161,11 @@ private:
 
     FilePicker *m_picker = nullptr;
     QString m_recentPath;
+    bool m_recordsRecentFiles = true;
     QFile m_file;
     uchar *m_mapped = nullptr;
     size_t m_mappedSize = 0;
-    QByteArray m_fallbackBuffer;
+    QByteArray m_buffer;
 
     ParsedBinary m_parsed;
     HexModel m_hexModel;

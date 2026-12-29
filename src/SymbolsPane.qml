@@ -47,6 +47,7 @@ ColumnLayout {
                         border.color: parent.active ? theme.accent : "#323240"
                     }
                     contentItem: Label {
+                        textFormat: Text.PlainText
                         text: parent.text
                         font.pixelSize: 11
                         font.bold: parent.active
@@ -59,6 +60,7 @@ ColumnLayout {
             }
 
             Label {
+                textFormat: Text.PlainText
                 text: backend.filteredSymbols.length + " / " + backend.totalSymbolCount
                 font.pixelSize: 11
                 font.family: "monospace"
@@ -94,6 +96,7 @@ ColumnLayout {
                     color: modelData.kind === "Import" ? "#1c2a3a"
                          : (modelData.kind === "Export" ? "#1b3224" : "#252530")
                     Label {
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: modelData.kind
                         font.pixelSize: 10
@@ -104,6 +107,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: modelData.name
                     font.pixelSize: 12
@@ -113,6 +117,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 160
                     text: modelData.library !== "" ? modelData.library : modelData.section
                     font.pixelSize: 11
@@ -122,6 +127,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 74
                     text: modelData.type
                     font.pixelSize: 11
@@ -130,6 +136,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 130
                     text: modelData.addressHex
                     font.pixelSize: 12

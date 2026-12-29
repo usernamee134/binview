@@ -1,6 +1,14 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QNetworkReply>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickView>
+#include <QRegularExpression>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <chrono>
@@ -10,7 +18,9 @@
 
 #include "backend.h"
 #include "binaryparser.h"
+#include "offlinenetwork.h"
 #include "synthetic_binaries.h"
+#include "terminaltext.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -1687,6 +1697,216 @@ private slots:
             destroying = true;
         }
         QCOMPARE(changedDuringDtor, 0);
+    }
+
+    void escapesControlCharactersForTheTerminal() {
+        QCOMPARE(terminalSafe(QString("plain имя\tx")), QString("plain имя\tx"));
+        QCOMPARE(terminalSafe(QString("\x1b]52;c;eA==\x07")), QString("\\x1b]52;c;eA==\\x07"));
+        QCOMPARE(terminalSafe(QString("a\nb\rc\x7f")), QString("a\\x0ab\\x0dc\\x7f"));
+        QCOMPARE(terminalSafe(QString(QChar(0x9b))), QString("\\x9b"));
+        QCOMPARE(terminalSafe(QString(QChar(0x202e))), QString("\\u202e"));
+
+        ParsedBinary p;
+        const QString evil = QStringLiteral("\x1b[2J");
+        p.interpreter = p.fileName = evil;
+        p.neededLibraries << evil;
+        p.sections.append(BinarySection{});
+        p.sections[0].name = evil;
+        p.symbols.append(BinarySymbol{});
+        p.symbols[0].name = evil;
+        const ParsedBinary safe = terminalSafe(p);
+        for (const QString &s : {safe.interpreter, safe.fileName, safe.neededLibraries.at(0),
+                                 safe.sections.at(0).name, safe.symbols.at(0).name})
+            QCOMPARE(s, QString("\\x1b[2J"));
+
+        // Escaping for JSON must not change the value a consumer reads.
+        const QJsonObject obj{{"k", QString(QChar(0x9b)) + QChar(0x202e) + QStringLiteral("ж")}};
+        const QString json = terminalSafeJson(QString::fromUtf8(QJsonDocument(obj).toJson()));
+        QVERIFY(!json.contains(QChar(0x9b)) && !json.contains(QChar(0x202e)));
+        QCOMPARE(QJsonDocument::fromJson(json.toUtf8()).object(), obj);
+    }
+
+    void qmlNeverRendersFileTextAsHtml() {
+        const QString srcDir = QFINDTESTDATA("../src");
+        QVERIFY(!srcDir.isEmpty());
+        const QStringList files = QDir(srcDir).entryList({"*.qml"});
+        QVERIFY(files.size() >= 7);
+        static const QRegularExpression text(R"(\b(Label|Text) \{(?!\s*textFormat: Text\.PlainText))");
+        for (const QString &name : files) {
+            QFile f(srcDir + "/" + name);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QVERIFY2(!text.match(QString::fromUtf8(f.readAll())).hasMatch(), qPrintable(name));
+        }
+    }
+
+    void qmlNetworkRequestsNeverLeaveTheProcess() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        OfflineNetworkFactory factory;
+        QObject parent;
+        QNetworkAccessManager *nam = factory.create(&parent);
+        QNetworkReply *reply = nam->get(QNetworkRequest(QUrl(QString("http://127.0.0.1:%1/x.png").arg(server.serverPort()))));
+        QTRY_VERIFY(reply->isFinished());
+        QVERIFY(reply->error() != QNetworkReply::NoError);
+        QVERIFY(!server.waitForNewConnection(200));
+    }
+
+    void helpOverlayReopensAfterBackdropClick() {
+        const QString srcDir = QFINDTESTDATA("../src");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile f(dir.filePath("Host.qml"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QString("import QtQuick\nimport \"file://%1\"\nItem { width: 900; height: 700; property bool help: true\n"
+                        "HelpOverlay { objectName: \"overlay\"; visible: parent.help; onCloseRequested: parent.help = false } }\n")
+                    .arg(QDir(srcDir).absolutePath()).toUtf8());
+        f.close();
+
+        QQuickStyle::setStyle("Material");
+        Theme theme(dir.path());
+        QQuickView view;
+        view.engine()->rootContext()->setContextProperty("theme", &theme);
+        view.setSource(QUrl::fromLocalFile(f.fileName()));
+        QVERIFY2(view.status() == QQuickView::Ready, qPrintable(view.errors().value(0).toString()));
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        auto *overlay = view.rootObject()->findChild<QQuickItem *>("overlay");
+        QVERIFY(overlay && overlay->isVisible());
+        QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, QPoint(5, 5));
+        QTRY_VERIFY(!overlay->isVisible());
+        QCOMPARE(view.rootObject()->property("help").toBool(), false);
+        view.rootObject()->setProperty("help", true);
+        QVERIFY(overlay->isVisible());
+    }
+
+    void survivesTruncationAndRebuildOfTheOpenFile() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("target.bin");
+        auto write = [&](const QByteArray &data) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+        };
+        QVERIFY(write(QByteArray(1 << 20, 'A')));
+        Backend backend(nullptr, dir.filePath("recent.json"));
+        QVERIFY(backend.openFile(path));
+
+        // Through a mapping this read raised SIGBUS.
+        QVERIFY(QFile::resize(path, 100));
+        QCOMPARE(backend.hexModel()->formatSlice((1 << 20) - 1, 1, "hex"), QString("41"));
+
+        // make clean && make: the file is gone for longer than the debounce.
+        QVERIFY(QFile::remove(path));
+        QTest::qWait(900);
+        QVERIFY(write(QByteArray(5000, 'B')));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.rawSize(), static_cast<size_t>(5000), 5000);
+
+        // The watch must be live again on the new inode.
+        QVERIFY(write(QByteArray(6000, 'C')));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.rawSize(), static_cast<size_t>(6000), 5000);
+    }
+
+    void recentFilesCanBeTurnedOff() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString recent = dir.filePath("recent.json");
+        Backend backend(nullptr, recent);
+        backend.setRecordsRecentFiles(false);
+        QVERIFY(backend.openFile(QCoreApplication::applicationFilePath()));
+        QVERIFY(!QFile::exists(recent));
+        QVERIFY(backend.recentFiles().isEmpty());
+    }
+
+    void hardeningVerdictsMatchWhatTheFormatDefines() {
+        auto parse = [](const QByteArray &d) {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(d.constData()), d.size());
+        };
+        auto status = [](const ParsedBinary &p, const QString &name) {
+            for (const auto &m : p.mitigations)
+                if (m.name == name) return m.status;
+            return QString();
+        };
+
+        // MH_PIE means something only on MH_EXECUTE.
+        QByteArray dylib = buildSyntheticMachO64Rich();
+        putU32(dylib, 24, 0x80);
+        QCOMPARE(status(parse(dylib), "PIE"), QString("N/A"));
+        QByteArray exe = buildSyntheticMachO64();
+        QCOMPARE(status(parse(exe), "PIE"), QString("Enabled"));
+        putU32(exe, 24, 0);
+        QCOMPARE(status(parse(exe), "PIE"), QString("Disabled"));
+
+        QByteArray pe = buildSyntheticPe64();
+        QCOMPARE(status(parse(pe), "ASLR"), QString("Enabled"));
+        QCOMPARE(status(parse(pe), "HighEntropyVA"), QString("Enabled"));
+        putU16(pe, 0x96, 0x0023); // + RELOCS_STRIPPED
+        QCOMPARE(status(parse(pe), "ASLR"), QString("Disabled"));
+        QCOMPARE(status(parse(pe), "HighEntropyVA"), QString("Disabled"));
+
+        QByteArray repro = buildSyntheticPe64();
+        putU32(repro, 0x98 + 112 + 6 * 8, 0x2300); // Debug directory, file 0x700
+        putU32(repro, 0x98 + 116 + 6 * 8, 28);
+        putU32(repro, 0x700 + 12, 2);
+        QVERIFY(!parse(repro).compileTime.isEmpty());
+        putU32(repro, 0x700 + 12, 16); // IMAGE_DEBUG_TYPE_REPRO
+        QVERIFY(parse(repro).compileTime.isEmpty());
+
+        const QString libc = "/usr/lib/libc.so.6";
+        QFile f(libc);
+        if (f.open(QIODevice::ReadOnly))
+            QCOMPARE(parse(f.readAll()).fileType, QString("Shared Object (.so)"));
+
+        // No section headers, hence no symbol table to judge by.
+        QFile self(QCoreApplication::applicationFilePath());
+        QVERIFY(self.open(QIODevice::ReadOnly));
+        QByteArray elf = self.readAll();
+        if (elf.at(4) == 2 && elf.at(5) == 1) {
+            putU64(elf, 0x28, 0);  // e_shoff
+            putU16(elf, 0x3c, 0);  // e_shnum
+            putU16(elf, 0x3e, 0);  // e_shstrndx
+            QCOMPARE(status(parse(elf), "Stack Canary"), QString("Unknown"));
+            QCOMPARE(status(parse(elf), "FORTIFY"), QString("Unknown"));
+        }
+    }
+
+    void withholdsImphashOfCappedImportList() {
+        auto build = [](int count) {
+            QByteArray pe = buildSyntheticPe64();
+            pe.resize(0x800 + (count + 1) * 8, '\0');
+            putU32(pe, 0x188 + 40 + 8, pe.size() - 0x400);  // .rdata VirtualSize
+            putU32(pe, 0x188 + 40 + 16, pe.size() - 0x400); // .rdata SizeOfRawData
+            putU32(pe, 0x400, 0x2400);                      // thunks at file 0x800
+            for (int i = 0; i < count; ++i)
+                putU64(pe, 0x800 + i * 8, (1ULL << 63) | static_cast<uint64_t>(i + 1));
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(pe.constData()), pe.size());
+        };
+        auto truncated = [](const ParsedBinary &p) {
+            for (const auto &f : p.findings)
+                if (f.title == "Import list truncated") return true;
+            return false;
+        };
+        const ParsedBinary full = build(4096);
+        QCOMPARE(full.imphash.size(), 32);
+        QVERIFY(!truncated(full));
+        const ParsedBinary capped = build(4097);
+        QVERIFY(capped.imphash.isEmpty());
+        QVERIFY(truncated(capped));
+    }
+
+    void stripsSymbolVersionsFromSymtabNames() {
+        QFile self(QCoreApplication::applicationFilePath());
+        QVERIFY(self.open(QIODevice::ReadOnly));
+        const QByteArray elf = self.readAll();
+        const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size());
+        QSet<QString> imports;
+        for (const auto &s : p.symbols) {
+            QVERIFY2(!s.rawName.contains(QChar('@')), qPrintable(s.rawName));
+            if (s.kind != "Import")
+                continue;
+            QVERIFY2(!imports.contains(s.rawName), qPrintable(s.rawName));
+            imports.insert(s.rawName);
+        }
+        QVERIFY(!imports.isEmpty());
     }
 };
 

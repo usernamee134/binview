@@ -5,13 +5,17 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
+
+    // Assigning visible here would destroy the binding the window sets on it.
+    signal closeRequested()
+
     anchors.fill: parent
     color: "#cc0a0a0d"
     z: 100
 
     MouseArea {
         anchors.fill: parent
-        onClicked: root.visible = false
+        onClicked: root.closeRequested()
     }
 
     Rectangle {
@@ -34,6 +38,7 @@ Rectangle {
             RowLayout {
                 Layout.fillWidth: true
                 Label {
+                    textFormat: Text.PlainText
                     text: qsTr("Keyboard Shortcuts")
                     font.pixelSize: 16
                     font.bold: true
@@ -41,6 +46,7 @@ Rectangle {
                 }
                 Item { Layout.fillWidth: true }
                 Label {
+                    textFormat: Text.PlainText
                     text: "Esc / ?"
                     font.pixelSize: 11
                     font.family: "monospace"
@@ -75,6 +81,7 @@ Rectangle {
                         implicitHeight: 24
 
                         Label {
+                            textFormat: Text.PlainText
                             id: keyLabel
                             anchors.centerIn: parent
                             text: modelData.key
@@ -85,6 +92,7 @@ Rectangle {
                     }
 
                     Label {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: modelData.desc
                         font.pixelSize: 12

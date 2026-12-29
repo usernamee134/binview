@@ -19,7 +19,9 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "offlinenetwork.h"
 #include "portalfilepicker.h"
+#include "terminaltext.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -209,7 +211,7 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
 void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
     out << "\n" << c.yellow() << "Symbols / Imports / Exports" << c.reset();
     if (!filter.isEmpty())
-        out << c.dim() << " [filter: " << filter << "]" << c.reset();
+        out << c.dim() << " [filter: " << terminalSafe(filter) << "]" << c.reset();
     out << "\n";
     int matched = 0;
     for (const auto &sym : p.symbols) {
@@ -236,7 +238,7 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
 void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
     out << "\n" << c.yellow() << "Strings" << c.reset();
     if (!filter.isEmpty())
-        out << c.dim() << " [filter: " << filter << "]" << c.reset();
+        out << c.dim() << " [filter: " << terminalSafe(filter) << "]" << c.reset();
     out << "\n";
     int matched = 0;
     for (const auto &s : p.strings) {
@@ -304,7 +306,7 @@ bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrE
 
     // off < size holds here, so neither the add nor the later end - off wraps.
     const uint64_t end = off + std::min<uint64_t>(std::max<uint64_t>(1, length), size - off);
-    const QString sec = backend.parsed().sectionForOffset(off);
+    const QString sec = terminalSafe(backend.parsed().sectionForOffset(off));
     out << c.yellow() << "Hex Dump" << c.reset()
         << " offset=" << c.cyan() << "0x" << QString::number(off, 16) << c.reset()
         << " len=" << (end - off)
@@ -484,7 +486,7 @@ int runCli(int argc, char *argv[]) {
             bool okMin = false;
             const int parsed = raw.toInt(&okMin, 10);
             if (!okMin) {
-                err << "Invalid value for --min: \"" << raw << "\" (expected an integer 3-32).\n";
+                err << "Invalid value for --min: \"" << terminalSafe(raw) << "\" (expected an integer 3-32).\n";
                 return 2;
             }
             if (parsed < 3 || parsed > 32) {
@@ -521,7 +523,7 @@ int runCli(int argc, char *argv[]) {
             continue;
         }
 
-        err << "Unknown option: " << a << "\n";
+        err << "Unknown option: " << terminalSafe(a) << "\n";
         printUsage(err);
         return 2;
     }
@@ -565,16 +567,17 @@ int runCli(int argc, char *argv[]) {
     }
 
     Backend backend;
+    backend.setRecordsRecentFiles(false);
     backend.setMinStringLength(minLen);
     if (!backend.openUrl(target)) {
         // A failed parse still leaves the file mapped, and the hex dump, hashes
         // and entropy of a malformed binary are exactly what you want in that
         // case. Only give up when there is no readable data at all.
         if (!backend.rawData() || backend.rawSize() == 0) {
-            err << backend.errorMessage() << "\n";
+            err << terminalSafe(backend.errorMessage()) << "\n";
             return 1;
         }
-        err << "Warning: " << backend.errorMessage() << " — continuing with raw file data.\n";
+        err << "Warning: " << terminalSafe(backend.errorMessage()) << " — continuing with raw file data.\n";
         err.flush();
     }
 
@@ -587,15 +590,15 @@ int runCli(int argc, char *argv[]) {
     QTextStream bufOut(&buffer);
 
     if (jsonFlag) {
-        bufOut << QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented));
+        bufOut << terminalSafeJson(QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented)));
     } else if (!hexAddr.isEmpty()) {
         QString hexErr;
         if (!printHexDump(bufOut, backend, hexAddr, hexLen, color, &hexErr)) {
-            err << hexErr << "\n";
+            err << terminalSafe(hexErr) << "\n";
             return 2;
         }
     } else {
-        const auto &p = backend.parsed();
+        const ParsedBinary p = terminalSafe(backend.parsed());
         const bool wantSections = (mode == "sections") || explicitSections;
         const bool wantSymbols = (mode == "symbols") || explicitSymbols;
         const bool wantStrings = (mode == "strings") || explicitStrings;
@@ -681,7 +684,9 @@ int main(int argc, char *argv[]) {
         break;
     }
 
+    OfflineNetworkFactory offline;   // must outlive the engine
     QQmlApplicationEngine engine;
+    engine.setNetworkAccessManagerFactory(&offline);
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);

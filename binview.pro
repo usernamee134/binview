@@ -1,4 +1,4 @@
-QT += core gui qml quick quickcontrols2 dbus
+QT += core gui network qml quick quickcontrols2 dbus
 
 CONFIG += c++17 release
 TARGET = binview
@@ -11,7 +11,9 @@ HEADERS += \
     src/binaryparser.h \
     src/backend.h \
     src/filepicker.h \
+    src/offlinenetwork.h \
     src/portalfilepicker.h \
+    src/terminaltext.h \
     src/theme.h \
     src/translator.h
 

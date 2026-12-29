@@ -763,6 +763,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     // Parse DT_* dynamic entries.
     bool bindNow = false;
     bool df1Pie = false;
+    bool hasSoname = false;
     bool hasTextRel = false;
     QString rpath, runpath;
     // DT_NEEDED can repeat up to the 4096-entry cap, and QStringList::contains
@@ -830,6 +831,8 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                     seenLibraries.insert(lib);
                     out.neededLibraries.append(lib);
                 }
+            } else if (tag == 14) {
+                hasSoname = true;
             } else if (tag == 15 && dynstrSize > 0) {
                 const QString p = readTableString(dynstrOffset, dynstrSize, val);
                 if (!p.isEmpty())
@@ -855,6 +858,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     // Parse .dynsym and .symtab symbols (with native C++ demangling).
     bool hasCanary = false;
     bool hasFortify = false;
+    bool sawSymbolTable = false;
     QSet<QString> seenSymbols;
     uint64_t symbolBudget = kMaxSymbolsPerFile;
     uint64_t nameByteBudget = kMaxSymbolNameBytes;
@@ -888,6 +892,8 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
         const uint64_t count = std::min<uint64_t>(sh.size / entSize, symbolBudget);
         symbolBudget -= count;
         const bool isDyn = (sh.type == 11);
+        if (count > 0)
+            sawSymbolTable = true;
 
         uint64_t shndxOffset = 0, shndxCount = 0;
         const auto shndxIt = shndxTableFor.constFind(static_cast<uint32_t>(sIdx));
@@ -924,7 +930,15 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
             if (stName == 0)
                 continue;
-            const QString rawName = readTableString(strSec.offset, strSec.size, stName);
+            QString rawName = readTableString(strSec.offset, strSec.size, stName);
+            // GNU ld writes puts@GLIBC_2.2.5 into .symtab where .dynsym has a
+            // plain puts. Left on, the version hides duplicates and stops the
+            // demangler. A leading '?' is an MSVC name, whose '@' is its own.
+            if (!isDyn && !rawName.startsWith(QChar('?'))) {
+                const qsizetype at = rawName.indexOf(QChar('@'));
+                if (at > 0)
+                    rawName.truncate(at);
+            }
             if (rawName.isEmpty())
                 continue;
             // Names are kept twice over, in the symbol and in the dedup key, so
@@ -1006,7 +1020,9 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
     else if (eType == 2)
         out.fileType = "Executable (No-PIE)";
     else if (eType == 3)
-        out.fileType = (!out.interpreter.isEmpty() || df1Pie) ? "PIE Executable" : "Shared Object (.so)";
+        // libc.so.6 is runnable and so has an interpreter, but its DT_SONAME
+        // makes it a library. PIEs older than DF_1_PIE have only the former.
+        out.fileType = (df1Pie || (!out.interpreter.isEmpty() && !hasSoname)) ? "PIE Executable" : "Shared Object (.so)";
     else if (eType == 4)
         out.fileType = "Core Dump";
     else
@@ -1054,18 +1070,20 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
 
     out.mitigations.append({
         "Stack Canary",
-        hasCanary ? "Enabled" : "Not Found",
-        hasCanary ? "good" : "warn",
+        hasCanary ? "Enabled" : (sawSymbolTable ? "Not Found" : "Unknown"),
+        hasCanary ? "good" : (sawSymbolTable ? "warn" : "info"),
         hasCanary ? "Imports __stack_chk_fail / __stack_chk_guard."
-                  : "No stack smash protector symbols detected (-fstack-protector-strong)."
+                  : (sawSymbolTable ? "No stack smash protector symbols detected (-fstack-protector-strong)."
+                                    : "No symbol table could be read, so its use cannot be determined.")
     });
 
     out.mitigations.append({
         "FORTIFY",
-        hasFortify ? "Enabled" : "Not Found",
+        hasFortify ? "Enabled" : (sawSymbolTable ? "Not Found" : "Unknown"),
         hasFortify ? "good" : "info",
         hasFortify ? "Fortified *_chk libc wrappers imported."
-                   : "No fortified *_chk wrappers detected (-D_FORTIFY_SOURCE=3)."
+                   : (sawSymbolTable ? "No fortified *_chk wrappers detected (-D_FORTIFY_SOURCE=3)."
+                                     : "No symbol table could be read, so its use cannot be determined.")
     });
 
     if (eMachine == 62 || eMachine == 3) {
@@ -1261,6 +1279,9 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     QCryptographicHash impHash(QCryptographicHash::Md5);
     bool hasImpHashEntry = false;
     bool importsTruncated = false;
+    // Set when a per-DLL or descriptor cap cut the list short. Unlike
+    // importsTruncated it does not stop the walk, so later DLLs still show.
+    bool importsCapped = false;
     uint64_t symbolBudget = kMaxSymbolsPerFile;
     uint64_t nameByteBudget = kMaxSymbolNameBytes;
     QSet<QString> seenLibraries;
@@ -1268,13 +1289,17 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (readDataDir(1, &impRva, &impSize)) {
         uint64_t impOff = 0;
         if (peRvaToOffset(impRva, out.sections, imageBase, &impOff)) {
-            for (int d = 0; d < 512 && !importsTruncated; ++d) {
+            for (int d = 0; d <= 512 && !importsTruncated; ++d) {
                 const uint64_t descOff = impOff + static_cast<uint64_t>(d) * 20;
                 uint32_t origFirstThunk = 0, nameRva = 0, firstThunk = 0;
                 if (!r.u32(descOff, &origFirstThunk) || !r.u32(descOff + 12, &nameRva) || !r.u32(descOff + 16, &firstThunk))
                     break;
                 if (origFirstThunk == 0 && nameRva == 0 && firstThunk == 0)
                     break;
+                if (d == 512) {
+                    importsCapped = true;
+                    break;
+                }
                 uint64_t dllNameOff = 0;
                 if (!peRvaToOffset(nameRva, out.sections, imageBase, &dllNameOff))
                     continue;
@@ -1300,7 +1325,7 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     continue;
 
                 const uint64_t step = is64 ? 8 : 4;
-                for (int t = 0; t < 4096; ++t) {
+                for (int t = 0; t <= 4096; ++t) {
                     const uint64_t entryOff = thunkOff + static_cast<uint64_t>(t) * step;
                     uint64_t val = 0;
                     if (is64) {
@@ -1312,6 +1337,10 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     }
                     if (val == 0)
                         break;
+                    if (t == 4096) {
+                        importsCapped = true;
+                        break;
+                    }
 
                     BinarySymbol sym;
                     sym.kind = "Import";
@@ -1350,8 +1379,13 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
             }
         }
     }
-    if (hasImpHashEntry && !importsTruncated)
+    // A hash over part of the imports looks valid and matches nothing.
+    if (importsTruncated || importsCapped) {
+        out.findings.append({"info", QStringLiteral("Import list truncated"),
+                             QStringLiteral("The file has more imports than are read; the list is partial and no imphash is given.")});
+    } else if (hasImpHashEntry) {
         out.imphash = QString::fromLatin1(impHash.result().toHex());
+    }
 
     // Export Directory Table (Directory 0)
     uint32_t expRva = 0, expSize = 0;
@@ -1399,8 +1433,6 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
         }
     }
 
-    const bool aslr = (dllChars & 0x0040) != 0;
-    const bool highEntropy = (dllChars & 0x0020) != 0;
     const bool dep = (dllChars & 0x0100) != 0;
     const bool cfg = (dllChars & 0x4000) != 0;
     const bool noSeh = (dllChars & 0x0400) != 0;
@@ -1408,6 +1440,12 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     const bool hasCert = readDataDir(4, &secRva, &secSz);
     uint32_t clrRva = 0, clrSz = 0;
     const bool isDotNet = readDataDir(14, &clrRva, &clrSz);
+
+    // Without relocations the loader cannot move the image, whatever
+    // DYNAMIC_BASE says. Managed images are exempt: IL needs no relocations.
+    const bool relocsStripped = (characteristics & 0x0001) != 0 && !isDotNet;
+    const bool aslr = (dllChars & 0x0040) != 0 && !relocsStripped;
+    const bool highEntropy = (dllChars & 0x0020) != 0 && aslr;
 
     bool peCetCompat = false;
     uint32_t dbgRva = 0, dbgSz = 0;
@@ -1419,6 +1457,10 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                 const uint64_t eOff = dbgOff + static_cast<uint64_t>(i) * 28;
                 uint32_t dbgType = 0, rawSz = 0, rawPtr = 0;
                 if (r.u32(eOff + 12, &dbgType) && r.u32(eOff + 16, &rawSz) && r.u32(eOff + 24, &rawPtr)) {
+                    // IMAGE_DEBUG_TYPE_REPRO: a reproducible build stores a
+                    // content hash in TimeDateStamp, not a time.
+                    if (dbgType == 16)
+                        out.compileTime.clear();
                     if (dbgType == 20 && rawSz >= 4 && rawPtr != 0) {
                         uint32_t exChars = 0;
                         if (r.u32(rawPtr, &exChars) && (exChars & 0x0001u))
@@ -1430,7 +1472,8 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     }
 
     out.mitigations.append({"ASLR", aslr ? "Enabled" : "Disabled", aslr ? "good" : "bad",
-                            "IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x0040)."});
+                            relocsStripped ? "Relocations are stripped (IMAGE_FILE_RELOCS_STRIPPED), so the image cannot be rebased."
+                                           : "IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x0040)."});
     if (is64) {
         out.mitigations.append({"HighEntropyVA", highEntropy ? "Enabled" : "Disabled", highEntropy ? "good" : "warn",
                                 "64-bit high-entropy ASLR address space (0x0020)."});
@@ -1656,8 +1699,13 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
     const bool allowStackExec = (flags & 0x00020000u) != 0;
     const bool noHeapExec = (flags & 0x01000000u) != 0;
 
-    out.mitigations.append({"PIE", pie ? "Enabled" : "Disabled", pie ? "good" : "bad",
-                            "MH_PIE enables ASLR for Mach-O images."});
+    if (fileType == 2) { // MH_EXECUTE
+        out.mitigations.append({"PIE", pie ? "Enabled" : "Disabled", pie ? "good" : "bad",
+                                "MH_PIE enables ASLR for Mach-O images."});
+    } else {
+        out.mitigations.append({"PIE", "N/A", "info",
+                                "MH_PIE is only defined for main executables (MH_EXECUTE)."});
+    }
     out.mitigations.append({"NX Stack", !allowStackExec ? "Enabled" : "Disabled", !allowStackExec ? "good" : "bad",
                             "Absence of MH_ALLOW_STACK_EXECUTION keeps the stack non-executable."});
     out.mitigations.append({"NX Heap", noHeapExec ? "Enabled" : "Default", noHeapExec ? "good" : "info",

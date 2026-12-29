@@ -55,6 +55,7 @@ ScrollView {
                     spacing: 10
 
                     Label {
+                        textFormat: Text.PlainText
                         text: qsTr("Metadata")
                         font.pixelSize: 13
                         font.bold: true
@@ -84,12 +85,14 @@ ScrollView {
                                 spacing: 8
 
                                 Label {
+                                    textFormat: Text.PlainText
                                     Layout.preferredWidth: 120
                                     text: modelData.k
                                     font.pixelSize: 12
                                     color: "#8f8fa0"
                                 }
                                 Label {
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                     text: modelData.v
                                     font.pixelSize: 12
@@ -105,8 +108,8 @@ ScrollView {
                         visible: root.info.stripped !== undefined && root.info.stripped !== null
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { Layout.preferredWidth: 120; text: qsTr("Stripped"); font.pixelSize: 12; color: "#8f8fa0" }
-                        Label { Layout.fillWidth: true; text: root.info.stripped ? qsTr("Yes") : qsTr("No"); font.pixelSize: 12; color: "#e6e6f0" }
+                        Label { textFormat: Text.PlainText; Layout.preferredWidth: 120; text: qsTr("Stripped"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.info.stripped ? qsTr("Yes") : qsTr("No"); font.pixelSize: 12; color: "#e6e6f0" }
                     }
 
                     RowLayout {
@@ -114,12 +117,14 @@ ScrollView {
                         Layout.fillWidth: true
                         spacing: 8
                         Label {
+                            textFormat: Text.PlainText
                             Layout.preferredWidth: 120
                             text: (root.info.interpreter || "") !== "" ? qsTr("Interpreter") : qsTr("Subsystem")
                             font.pixelSize: 12
                             color: "#8f8fa0"
                         }
                         Label {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: (root.info.interpreter || "") !== "" ? root.info.interpreter : (root.info.subsystem || "")
                             font.pixelSize: 12
@@ -133,32 +138,32 @@ ScrollView {
                         visible: (root.info.abiTag || "") !== ""
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { Layout.preferredWidth: 120; text: qsTr("ABI Tag"); font.pixelSize: 12; color: "#8f8fa0" }
-                        Label { Layout.fillWidth: true; text: root.info.abiTag || ""; font.pixelSize: 12; color: "#d4d4e0" }
+                        Label { textFormat: Text.PlainText; Layout.preferredWidth: 120; text: qsTr("ABI Tag"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.info.abiTag || ""; font.pixelSize: 12; color: "#d4d4e0" }
                     }
 
                     RowLayout {
                         visible: (root.info.isaLevel || "") !== ""
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { Layout.preferredWidth: 120; text: qsTr("ISA Level"); font.pixelSize: 12; color: "#8f8fa0" }
-                        Label { Layout.fillWidth: true; text: root.info.isaLevel || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                        Label { textFormat: Text.PlainText; Layout.preferredWidth: 120; text: qsTr("ISA Level"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.info.isaLevel || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
                     }
 
                     RowLayout {
                         visible: (root.info.compileTime || "") !== ""
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { Layout.preferredWidth: 120; text: qsTr("Compile Time"); font.pixelSize: 12; color: "#8f8fa0" }
-                        Label { Layout.fillWidth: true; text: root.info.compileTime || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                        Label { textFormat: Text.PlainText; Layout.preferredWidth: 120; text: qsTr("Compile Time"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.info.compileTime || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
                     }
 
                     RowLayout {
                         visible: (root.info.toolchain || "") !== ""
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { Layout.preferredWidth: 120; text: qsTr("Toolchain"); font.pixelSize: 12; color: "#8f8fa0" }
-                        Label { Layout.fillWidth: true; text: root.info.toolchain || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
+                        Label { textFormat: Text.PlainText; Layout.preferredWidth: 120; text: qsTr("Toolchain"); font.pixelSize: 12; color: "#8f8fa0" }
+                        Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.info.toolchain || ""; font.pixelSize: 12; font.family: "monospace"; color: "#d4d4e0" }
                     }
 
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#24242f" }
@@ -172,8 +177,9 @@ ScrollView {
                             visible: (root.info.buildId || "") !== ""
                             Layout.fillWidth: true
                             spacing: 8
-                            Label { Layout.preferredWidth: 62; text: "Build ID"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label { textFormat: Text.PlainText; Layout.preferredWidth: 62; text: "Build ID"; font.pixelSize: 11; color: "#8f8fa0" }
                             Label {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: root.info.buildId || ""
                                 font.pixelSize: 11
@@ -193,8 +199,9 @@ ScrollView {
                             visible: (root.info.imphash || "") !== ""
                             Layout.fillWidth: true
                             spacing: 8
-                            Label { Layout.preferredWidth: 62; text: "Imphash"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label { textFormat: Text.PlainText; Layout.preferredWidth: 62; text: "Imphash"; font.pixelSize: 11; color: "#8f8fa0" }
                             Label {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: root.info.imphash || ""
                                 font.pixelSize: 11
@@ -213,8 +220,9 @@ ScrollView {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
-                            Label { Layout.preferredWidth: 62; text: "SHA-256"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label { textFormat: Text.PlainText; Layout.preferredWidth: 62; text: "SHA-256"; font.pixelSize: 11; color: "#8f8fa0" }
                             Label {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: root.info.sha256 || ""
                                 font.pixelSize: 11
@@ -233,8 +241,9 @@ ScrollView {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
-                            Label { Layout.preferredWidth: 62; text: "MD5"; font.pixelSize: 11; color: "#8f8fa0" }
+                            Label { textFormat: Text.PlainText; Layout.preferredWidth: 62; text: "MD5"; font.pixelSize: 11; color: "#8f8fa0" }
                             Label {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: root.info.md5 || ""
                                 font.pixelSize: 11
@@ -260,6 +269,7 @@ ScrollView {
                         Rectangle { Layout.fillWidth: true; height: 1; color: "#24242f" }
 
                         Label {
+                            textFormat: Text.PlainText
                             text: qsTr("Linked Libraries")
                             font.pixelSize: 11
                             font.bold: true
@@ -280,6 +290,7 @@ ScrollView {
                                     implicitWidth: libText.implicitWidth + 12
                                     implicitHeight: libText.implicitHeight + 6
                                     Label {
+                                        textFormat: Text.PlainText
                                         id: libText
                                         anchors.centerIn: parent
                                         text: modelData
@@ -316,6 +327,7 @@ ScrollView {
                         spacing: 8
 
                         Label {
+                            textFormat: Text.PlainText
                             text: qsTr("Security Mitigations")
                             font.pixelSize: 13
                             font.bold: true
@@ -342,6 +354,7 @@ ScrollView {
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Label {
+                                            textFormat: Text.PlainText
                                             text: modelData.name
                                             font.pixelSize: 12
                                             font.bold: true
@@ -354,6 +367,7 @@ ScrollView {
                                             implicitWidth: stLabel.implicitWidth + 12
                                             implicitHeight: stLabel.implicitHeight + 4
                                             Label {
+                                                textFormat: Text.PlainText
                                                 id: stLabel
                                                 anchors.centerIn: parent
                                                 text: modelData.status
@@ -365,6 +379,7 @@ ScrollView {
                                     }
 
                                     Label {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: modelData.detail
                                         font.pixelSize: 11
@@ -392,6 +407,7 @@ ScrollView {
                         spacing: 8
 
                         Label {
+                            textFormat: Text.PlainText
                             text: qsTr("Triage Findings")
                             font.pixelSize: 13
                             font.bold: true
@@ -399,6 +415,7 @@ ScrollView {
                         }
 
                         Label {
+                            textFormat: Text.PlainText
                             visible: backend.findings.length === 0
                             text: qsTr("No anomalies detected")
                             font.pixelSize: 12
@@ -422,12 +439,14 @@ ScrollView {
                                     anchors.margins: 8
                                     spacing: 2
                                     Label {
+                                        textFormat: Text.PlainText
                                         text: modelData.title
                                         font.pixelSize: 12
                                         font.bold: true
                                         color: theme.accent
                                     }
                                     Label {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: modelData.detail
                                         font.pixelSize: 11
@@ -461,6 +480,7 @@ ScrollView {
                 RowLayout {
                     Layout.fillWidth: true
                     Label {
+                        textFormat: Text.PlainText
                         text: qsTr("File Entropy & Section Map")
                         font.pixelSize: 13
                         font.bold: true
@@ -468,6 +488,7 @@ ScrollView {
                     }
                     Item { Layout.fillWidth: true }
                     Label {
+                        textFormat: Text.PlainText
                         text: qsTr("Packed threshold (7.2)")
                         font.pixelSize: 11
                         color: "#ff8c9a"
@@ -562,6 +583,7 @@ ScrollView {
                             HoverHandler { id: hoverSec; cursorShape: Qt.PointingHandCursor }
 
                             Label {
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 width: parent.width - 6
                                 text: modelData.name
@@ -581,6 +603,7 @@ ScrollView {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     text: qsTr("Click any section bar to jump in Hex")
                     font.pixelSize: 10
                     color: "#7f7f90"

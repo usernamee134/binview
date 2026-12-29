@@ -70,6 +70,7 @@ ColumnLayout {
                     border.color: "#363646"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 12
                     font.bold: true
@@ -104,6 +105,7 @@ ColumnLayout {
                     border.color: "#323242"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 13
                     color: "#e2e2ec"
@@ -125,6 +127,7 @@ ColumnLayout {
                     border.color: "#323242"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 13
                     color: "#e2e2ec"
@@ -149,6 +152,7 @@ ColumnLayout {
                     border.color: root.showVaColumn ? theme.accent : "#323242"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 11
                     font.bold: root.showVaColumn
@@ -179,6 +183,7 @@ ColumnLayout {
                         border.color: "#323242"
                     }
                     contentItem: Label {
+                        textFormat: Text.PlainText
                         text: parent.text
                         font.pixelSize: 11
                         color: "#dcdce8"
@@ -227,6 +232,7 @@ ColumnLayout {
                             border.color: "#2b2b39"
                         }
                         contentItem: Label {
+                            textFormat: Text.PlainText
                             text: parent.text
                             font.pixelSize: 10
                             font.family: "monospace"
@@ -264,10 +270,10 @@ ColumnLayout {
                     anchors.rightMargin: 16
                     spacing: 14
 
-                    Label { Layout.preferredWidth: 84; text: root.showVaColumn ? "VADDR" : "OFFSET"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-                    Label { Layout.preferredWidth: 396; text: "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-                    Label { Layout.preferredWidth: 145; text: "ASCII"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
-                    Label { Layout.fillWidth: true; text: "SECTION"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { textFormat: Text.PlainText; Layout.preferredWidth: 84; text: root.showVaColumn ? "VADDR" : "OFFSET"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { textFormat: Text.PlainText; Layout.preferredWidth: 396; text: "00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { textFormat: Text.PlainText; Layout.preferredWidth: 145; text: "ASCII"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
+                    Label { textFormat: Text.PlainText; Layout.fillWidth: true; text: "SECTION"; font.pixelSize: 10; font.family: "monospace"; font.bold: true; color: "#8a8a9c" }
                 }
             }
 
@@ -306,6 +312,7 @@ ColumnLayout {
                         spacing: 14
 
                         Label {
+                            textFormat: Text.PlainText
                             Layout.preferredWidth: 84
                             text: root.showVaColumn ? vaHex : offsetHex
                             font.pixelSize: 12
@@ -314,6 +321,7 @@ ColumnLayout {
                         }
 
                         Label {
+                            textFormat: Text.PlainText
                             Layout.preferredWidth: 396
                             text: hexBytes
                             font.pixelSize: 12
@@ -322,6 +330,7 @@ ColumnLayout {
                         }
 
                         Label {
+                            textFormat: Text.PlainText
                             Layout.preferredWidth: 145
                             text: asciiText
                             font.pixelSize: 12
@@ -330,6 +339,7 @@ ColumnLayout {
                         }
 
                         Label {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: sectionName
                             font.pixelSize: 11
@@ -369,6 +379,7 @@ ColumnLayout {
                     Item { height: 4 }
 
                     Label {
+                        textFormat: Text.PlainText
                         Layout.leftMargin: 14
                         Layout.rightMargin: 14
                         text: qsTr("Data Inspector")
@@ -404,11 +415,13 @@ ColumnLayout {
                             spacing: 1
 
                             Label {
+                                textFormat: Text.PlainText
                                 text: modelData.k
                                 font.pixelSize: 10
                                 color: "#858598"
                             }
                             Label {
+                                textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: modelData.v
                                 font.pixelSize: 12

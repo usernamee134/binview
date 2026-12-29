@@ -86,6 +86,7 @@ ApplicationWindow {
                     spacing: 10
 
                     Label {
+                        textFormat: Text.PlainText
                         text: qsTr("Binview")
                         font.pixelSize: 16
                         font.bold: true
@@ -107,6 +108,7 @@ ApplicationWindow {
                             spacing: 8
 
                             Label {
+                                textFormat: Text.PlainText
                                 text: backend.summary.fileName || ""
                                 font.pixelSize: 12
                                 font.bold: true
@@ -114,6 +116,7 @@ ApplicationWindow {
                                 color: theme.accent
                             }
                             Label {
+                                textFormat: Text.PlainText
                                 text: (backend.summary.format || "") + " • " + (backend.summary.architecture || "") + " • " + (backend.summary.fileSizeHuman || "")
                                 font.pixelSize: 11
                                 color: "#c4c4d4"
@@ -136,6 +139,7 @@ ApplicationWindow {
                             border.color: !backend.loaded ? theme.accent : "#363644"
                         }
                         contentItem: Label {
+                            textFormat: Text.PlainText
                             text: parent.text
                             font.pixelSize: 12
                             font.bold: true
@@ -211,6 +215,7 @@ ApplicationWindow {
                                 color: parent.active ? theme.accent : (parent.hovered ? "#22222c" : "transparent")
                             }
                             contentItem: Label {
+                                textFormat: Text.PlainText
                                 text: parent.text
                                 font.pixelSize: 12
                                 font.bold: parent.active
@@ -241,6 +246,7 @@ ApplicationWindow {
                                 implicitHeight: 20
 
                                 Label {
+                                    textFormat: Text.PlainText
                                     id: badgeTxt
                                     anchors.centerIn: parent
                                     text: {
@@ -272,6 +278,7 @@ ApplicationWindow {
                     anchors.rightMargin: 12
 
                     Label {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: backend.errorMessage !== "" ? backend.errorMessage : backend.statusMessage
                         font.pixelSize: 12
@@ -299,6 +306,7 @@ ApplicationWindow {
                     spacing: 14
 
                     Label {
+                        textFormat: Text.PlainText
                         Layout.alignment: Qt.AlignHCenter
                         text: qsTr("Drop a binary here or press Ctrl+O")
                         font.pixelSize: 20
@@ -307,6 +315,7 @@ ApplicationWindow {
                     }
 
                     Label {
+                        textFormat: Text.PlainText
                         Layout.alignment: Qt.AlignHCenter
                         Layout.maximumWidth: 520
                         text: qsTr("Supports ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O, and raw binaries natively via mmap")
@@ -328,6 +337,7 @@ ApplicationWindow {
                             color: theme.accent
                         }
                         contentItem: Label {
+                            textFormat: Text.PlainText
                             text: parent.text
                             font.pixelSize: 13
                             font.bold: true
@@ -347,6 +357,7 @@ ApplicationWindow {
                         spacing: 6
 
                         Label {
+                            textFormat: Text.PlainText
                             text: qsTr("Recent files")
                             font.pixelSize: 11
                             font.bold: true
@@ -367,6 +378,7 @@ ApplicationWindow {
                                 HoverHandler { id: recentHover; cursorShape: Qt.PointingHandCursor }
 
                                 Label {
+                                    textFormat: Text.PlainText
                                     anchors.fill: parent
                                     anchors.leftMargin: 12
                                     anchors.rightMargin: 12
@@ -422,6 +434,7 @@ ApplicationWindow {
             z: 90
 
             Label {
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
                 text: qsTr("Drop file to inspect")
                 font.pixelSize: 22
@@ -432,6 +445,7 @@ ApplicationWindow {
 
         HelpOverlay {
             visible: win.helpVisible
+            onCloseRequested: win.helpVisible = false
         }
     }
 }

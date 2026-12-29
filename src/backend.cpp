@@ -15,6 +15,8 @@ namespace {
 
 constexpr int kBytesPerRow = 16;
 constexpr int kMaxFilteredRows = 2500;
+constexpr int kReloadDebounceMs = 200;
+constexpr int kMissingFilePollMs = 500;
 
 QString formatHex64(uint64_t v) {
     return QString("0x%1").arg(v, 0, 16);
@@ -252,11 +254,17 @@ Backend::Backend(FilePicker *picker, const QString &recentPath, QObject *parent)
     }
 
     m_reloadDebounce.setSingleShot(true);
-    m_reloadDebounce.setInterval(200);
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_reloadDebounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_reloadDebounce.start(kReloadDebounceMs); });
     connect(&m_reloadDebounce, &QTimer::timeout, this, [this] {
-        if (!m_parsed.filePath.isEmpty() && QFileInfo::exists(m_parsed.filePath))
+        const QString path = m_parsed.filePath;
+        if (path.isEmpty())
+            return;
+        if (QFileInfo::exists(path))
             reload();
+        // The watch died with the deleted inode, so nothing will announce the
+        // rebuilt file: "make clean && make" has to be polled for.
+        if (!QFileInfo::exists(path))
+            m_reloadDebounce.start(kMissingFilePollMs);
     });
 
     loadRecentFiles();
@@ -269,8 +277,8 @@ Backend::~Backend() {
 const uint8_t *Backend::rawData() const {
     if (m_mapped)
         return reinterpret_cast<const uint8_t *>(m_mapped);
-    if (!m_fallbackBuffer.isEmpty())
-        return reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
+    if (!m_buffer.isEmpty())
+        return reinterpret_cast<const uint8_t *>(m_buffer.constData());
     return nullptr;
 }
 
@@ -284,7 +292,7 @@ void Backend::unmapFile() {
     m_mappedSize = 0;
     if (m_file.isOpen())
         m_file.close();
-    m_fallbackBuffer.clear();
+    m_buffer.clear();
     m_hasSearchMatch = false;
     m_lastSearchOffset = 0;
 }
@@ -328,6 +336,13 @@ bool Backend::openFile(const QString &path) {
     };
 
     unmapFile();
+
+    // Re-arm the watch before reading. Done after the parse, it would discard
+    // the event of any write that landed while the parse was running.
+    if (!m_watcher.files().isEmpty())
+        m_watcher.removePaths(m_watcher.files());
+    m_watcher.addPath(absPath);
+
     m_file.setFileName(absPath);
     if (!m_file.open(QIODevice::ReadOnly)) {
         const QString errStr = m_file.errorString();
@@ -345,20 +360,25 @@ bool Backend::openFile(const QString &path) {
     }
 
     const uint8_t *ptr = nullptr;
-    m_mapped = m_file.map(0, sz);
+    // Touching a mapped page past the end of a file that was truncated after the
+    // mapping raises SIGBUS, and rebuilding an open binary does exactly that. A
+    // private copy cannot be pulled away. Only files too large to copy are
+    // still mapped, and those keep that risk.
+    if (sz > kMaxBufferedBytes)
+        m_mapped = m_file.map(0, sz);
     if (m_mapped) {
         ptr = reinterpret_cast<const uint8_t *>(m_mapped);
         m_mappedSize = static_cast<size_t>(sz);
     } else {
-        m_fallbackBuffer = m_file.readAll();
-        if (m_fallbackBuffer.isEmpty()) {
+        m_buffer = m_file.read(sz);
+        if (m_buffer.isEmpty()) {
             unmapFile();
             clearLoadedState();
             setError(tr("File is empty: %1").arg(info.fileName()));
             return false;
         }
-        ptr = reinterpret_cast<const uint8_t *>(m_fallbackBuffer.constData());
-        m_mappedSize = static_cast<size_t>(m_fallbackBuffer.size());
+        ptr = reinterpret_cast<const uint8_t *>(m_buffer.constData());
+        m_mappedSize = static_cast<size_t>(m_buffer.size());
     }
 
     m_parsed = BinaryParser::parseMemory(ptr, m_mappedSize, absPath, m_minStringLength);
@@ -371,11 +391,8 @@ bool Backend::openFile(const QString &path) {
     m_hexModel.setDataSource(ptr, m_mappedSize, &m_parsed);
     rebuildFilteredSymbols();
     rebuildFilteredStrings();
-    recordRecentFile(absPath);
-
-    if (!m_watcher.files().isEmpty())
-        m_watcher.removePaths(m_watcher.files());
-    m_watcher.addPath(absPath);
+    if (m_recordsRecentFiles)
+        recordRecentFile(absPath);
 
     emit binaryChanged();
     return m_parsed.valid;

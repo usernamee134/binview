@@ -2,18 +2,19 @@
 
 ![Binview inspecting an ELF64 binary with the default Omarchy theme](docs/screenshot.png)
 
-Native ELF, PE and Mach-O binary format inspector, Shannon entropy analyzer, string extractor, and virtualized `mmap` hex viewer built for Omarchy Linux (C++17 + Qt Quick).
+Native ELF, PE and Mach-O binary format inspector, Shannon entropy analyzer, string extractor, and virtualized hex viewer built for Omarchy Linux (C++17 + Qt Quick).
 
-No shelling out to `file`, `readelf`, or `checksec`: `binview` maps the target file directly into memory and parses ELF32/ELF64 (little- and big-endian), PE32/PE32+ (`.exe`/`.dll`), Mach-O, and raw binary files natively in C++.
+No shelling out to `file`, `readelf`, or `checksec`: `binview` reads the target file into memory (files over 512 MiB are mapped instead) and parses ELF32/ELF64 (little- and big-endian), PE32/PE32+ (`.exe`/`.dll`), Mach-O, and raw binary files natively in C++.
 
 ## Features
 
-- **Native Binary Parsing (`mmap`)**: Parses ELF32/ELF64 (LE/BE), PE32/PE32+ (`.exe`/`.dll`), Mach-O (32/64-bit and universal), and raw binaries natively in C++ with strict bounds checking. Extracts GNU Build ID, ABI tag, x86-64 ISA level, PE compile timestamp, and PE **imphash**.
+- **Native Binary Parsing**: Parses ELF32/ELF64 (LE/BE), PE32/PE32+ (`.exe`/`.dll`), Mach-O (32/64-bit and universal), and raw binaries natively in C++ with strict bounds checking. Extracts GNU Build ID, ABI tag, x86-64 ISA level, PE compile timestamp, and PE **imphash**.
 - **Toolchain & Packer Identification**: Reports what produced the file as `Toolchain` — **Go** with its version from `.go.buildinfo`, **Rust** with its version, **UPX** (flagged as a triage finding, since a packed file's sections and symbols describe the stub and not the program), **PyInstaller**, `.NET/CLR`, and the GCC / Clang / rustc banners in `.comment`. A verdict resting only on supporting signals is labelled `(likely)`. Every signature is read from already-parsed names or from a fixed-size window, never from a pass over the file.
 - **First-Principles Security Hardening Audit**: Computes `PIE`, `NX`, `RELRO` (Full/Partial/None), `Stack Canary`, `FORTIFY`, **Intel CET (`IBT` + `SHSTK`)**, **ARM64 (`BTI` + `PAC`)**, `TEXTREL`, `RPATH/RUNPATH` for ELF; `ASLR`, `HighEntropyVA`, `DEP/NX`, `CFG`, `CET: SHSTK`, `NoSEH`, `Authenticode`, `.NET/CLR` for PE; and `PIE` / `NX Stack` / `NX Heap` for Mach-O.
 - **Shannon Entropy & Section Map**: Calculates overall and per-section entropy, renders a 128-bucket entropy graph with a `7.2` packed/encrypted threshold line, and provides a clickable proportional section map.
 - **C++ Demangling & Fast Filtering**: Demangles C++ symbols natively with a bound on the output size, extracts ASCII and UTF-16LE strings with section and VA mapping, and filters interactively in GUI or via `--filter` in CLI.
-- **Virtualized `mmap` Hex Viewer & Data Inspector**: Zero-copy hex + ASCII viewer with `Ctrl+G` jump by VA/offset, `Ctrl+F` hex wildcard (`7f 45 ?? 46`) or text search, `Offset / VA` column toggle, live LE/BE Data Inspector (`uint8`–`uint64`, `float32`/`float64`), and copy as Hex, C array, or Python `bytes`.
+- **Virtualized Hex Viewer & Data Inspector**: Hex + ASCII viewer with `Ctrl+G` jump by VA/offset, `Ctrl+F` hex wildcard (`7f 45 ?? 46`) or text search, `Offset / VA` column toggle, live LE/BE Data Inspector (`uint8`–`uint64`, `float32`/`float64`), and copy as Hex, C array, or Python `bytes`.
+- **Safe on Untrusted Files**: Control and bidi characters in names are escaped before they reach the terminal, the GUI shows them as plain text and makes no network requests, and rebuilding or truncating an open file (up to 512 MiB) does not crash the viewer.
 - **Omarchy Native**: Follows Omarchy's active accent color, Hyprland corner radius, and language (`en`, `ru`, `da`) live; opens via `xdg-desktop-portal`, drag-and-drop, persistent recent files, or CLI, and auto-reloads on recompile.
 
 ## Keyboard Shortcuts

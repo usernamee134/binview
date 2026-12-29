@@ -38,6 +38,7 @@ ColumnLayout {
                     color: !root.showSegments ? theme.accent : "#202029"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 12
                     font.bold: !root.showSegments
@@ -58,6 +59,7 @@ ColumnLayout {
                     color: root.showSegments ? theme.accent : "#202029"
                 }
                 contentItem: Label {
+                    textFormat: Text.PlainText
                     text: parent.text
                     font.pixelSize: 12
                     font.bold: root.showSegments
@@ -84,13 +86,13 @@ ColumnLayout {
             anchors.rightMargin: 16
             spacing: 10
 
-            Label { Layout.preferredWidth: 180; text: root.showSegments ? qsTr("Type") : qsTr("Name"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.preferredWidth: 110; visible: !root.showSegments; text: qsTr("Type"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.preferredWidth: 140; text: qsTr("Virtual Addr"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.preferredWidth: 110; text: qsTr("Offset"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.preferredWidth: 96; text: qsTr("Size"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.preferredWidth: 64; text: qsTr("Perms"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
-            Label { Layout.fillWidth: true; visible: !root.showSegments; text: qsTr("Entropy"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 180; text: root.showSegments ? qsTr("Type") : qsTr("Name"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 110; visible: !root.showSegments; text: qsTr("Type"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 140; text: qsTr("Virtual Addr"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 110; text: qsTr("Offset"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 96; text: qsTr("Size"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.preferredWidth: 64; text: qsTr("Perms"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
+            Label { textFormat: Text.PlainText; Layout.fillWidth: true; visible: !root.showSegments; text: qsTr("Entropy"); font.pixelSize: 11; font.bold: true; color: "#9090a2" }
             Item { Layout.preferredWidth: 64 }
         }
     }
@@ -116,6 +118,7 @@ ColumnLayout {
                 spacing: 10
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 180
                     text: root.showSegments ? modelData.type : modelData.name
                     font.pixelSize: 12
@@ -126,6 +129,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 110
                     visible: !root.showSegments
                     text: modelData.type || ""
@@ -136,6 +140,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 140
                     text: modelData.vaHex
                     font.pixelSize: 12
@@ -144,6 +149,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 110
                     text: modelData.offsetHex
                     font.pixelSize: 12
@@ -152,6 +158,7 @@ ColumnLayout {
                 }
 
                 Label {
+                    textFormat: Text.PlainText
                     Layout.preferredWidth: 96
                     text: modelData.sizeHuman
                     font.pixelSize: 12
@@ -167,6 +174,7 @@ ColumnLayout {
                          : (modelData.executable ? "#1b3324" : "#22222c")
 
                     Label {
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: modelData.permissions
                         font.pixelSize: 11
@@ -200,6 +208,7 @@ ColumnLayout {
                     }
 
                     Label {
+                        textFormat: Text.PlainText
                         text: Number(modelData.entropy || 0).toFixed(2)
                         font.pixelSize: 11
                         font.family: "monospace"
