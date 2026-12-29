@@ -49,6 +49,7 @@ int main(int argc, char *argv[]) {
 
     int bad = 0;
     bad += !writeSeed(dir, QStringLiteral("synth-pe32plus.exe"), synth::buildSyntheticPe64());
+    bad += !writeSeed(dir, QStringLiteral("synth-pe32plus-functions.exe"), synth::buildPe64WithFunctions());
     bad += !writeSeed(dir, QStringLiteral("synth-pe32.dll"), synth::buildSyntheticPe32());
     bad += !writeSeed(dir, QStringLiteral("synth-macho64.bin"), synth::buildSyntheticMachO64());
     bad += !writeSeed(dir, QStringLiteral("synth-macho64-rich.dylib"), synth::buildSyntheticMachO64Rich(false));

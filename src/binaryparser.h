@@ -45,7 +45,8 @@ struct BinarySymbol {
     uint64_t address = 0;
     uint64_t size = 0;
     uint64_t gotAddress = 0;   // ELF import: the GOT slot the loader fills in
-    uint64_t pltAddress = 0;   // ELF import: the stub that jumps through it
+    uint64_t pltAddress = 0;   // ELF and PE import: the stub that jumps through its slot
+    bool unnamed = false;      // The name is made up from the address
     QString risk;              // Why this import deserves a look, else empty
 };
 

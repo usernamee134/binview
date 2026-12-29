@@ -39,7 +39,11 @@ bool rangeInBounds(const uint8_t *data, size_t dataSize, uint64_t offset, uint64
     return offset <= limit && length <= limit - offset;
 }
 
-bool isDiffedSymbolKind(const QString &kind) {
+// A made-up name follows the address, and addresses move with every build.
+bool isDiffedSymbol(const BinarySymbol &sym) {
+    if (sym.unnamed || sym.rawName.isEmpty())
+        return false;
+    const QString &kind = sym.kind;
     return kind == QLatin1String("Import")
         || kind == QLatin1String("Export")
         || kind == QLatin1String("Symbol");
@@ -291,7 +295,7 @@ void diffSymbols(const ParsedBinary &before, const ParsedBinary &after, DiffColl
     beforeOrder.reserve(before.symbols.size());
     for (qsizetype i = 0; i < before.symbols.size(); ++i) {
         const BinarySymbol &sym = before.symbols[i];
-        if (sym.rawName.isEmpty() || !isDiffedSymbolKind(sym.kind))
+        if (!isDiffedSymbol(sym))
             continue;
         auto &bucket = beforeMap[{sym.kind, sym.rawName}];
         if (bucket.count == 0) {
@@ -307,7 +311,7 @@ void diffSymbols(const ParsedBinary &before, const ParsedBinary &after, DiffColl
     afterOrder.reserve(after.symbols.size());
     for (qsizetype i = 0; i < after.symbols.size(); ++i) {
         const BinarySymbol &sym = after.symbols[i];
-        if (sym.rawName.isEmpty() || !isDiffedSymbolKind(sym.kind))
+        if (!isDiffedSymbol(sym))
             continue;
         auto &bucket = afterMap[{sym.kind, sym.rawName}];
         if (bucket.count == 0) {

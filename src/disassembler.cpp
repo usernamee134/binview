@@ -33,7 +33,7 @@ Disassembler::Disassembler(const uint8_t *data, size_t size, const ParsedBinary 
             if (isPe && sym.address != 0)
                 m_slots.insert(sym.address, sym.name);
             if (sym.pltAddress != 0)
-                m_functions.insert(sym.pltAddress, sym.name + QLatin1String("@plt"));
+                m_functions.insert(sym.pltAddress, isPe ? sym.name : sym.name + QLatin1String("@plt"));
             continue;
         }
         if (sym.address == 0)

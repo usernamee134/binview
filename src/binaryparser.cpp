@@ -547,21 +547,16 @@ uint64_t countDynamicSymbols(const ByteReader &r, bool is64, uint16_t machine,
     return count;
 }
 
-// Finds the stubs that jump through a known GOT slot. Going by the jump and not
+// Reports every jump through a memory slot and where its stub starts. Going by the jump and not
 // by the layout of .plt covers lazy, IBT (.plt.sec) and BIND_NOW (.plt.got)
 // stubs alike.
-void findPltStubs(const ByteReader &r, uint64_t offset, uint64_t size, uint64_t address, uint16_t machine,
-                  uint64_t gotBase, bool alignedOnly, const QHash<uint64_t, int> &gotSlots, ParsedBinary &out) {
+template <typename Found>
+void findImportJumps(const ByteReader &r, uint64_t offset, uint64_t size, uint64_t address, uint16_t machine,
+                     uint64_t gotBase, Found found) {
     const uint8_t *code = r.raw() + offset;
     auto le32 = [code](uint64_t at) {
         return static_cast<uint32_t>(code[at]) | (static_cast<uint32_t>(code[at + 1]) << 8)
              | (static_cast<uint32_t>(code[at + 2]) << 16) | (static_cast<uint32_t>(code[at + 3]) << 24);
-    };
-    auto record = [&](uint64_t slot, uint64_t start) {
-        const auto it = gotSlots.constFind(slot);
-        if (it != gotSlots.constEnd() && out.symbols[*it].pltAddress == 0
-            && (!alignedOnly || (address + start) % 8 == 0))
-            out.symbols[*it].pltAddress = address + start;
     };
 
     if (machine == 62 || machine == 3) {
@@ -578,21 +573,22 @@ void findPltStubs(const ByteReader &r, uint64_t offset, uint64_t size, uint64_t 
                 slot = (code[i + 1] == 0x25 ? disp : gotBase + disp) & 0xffffffffu; // jmp [abs], jmp [ebx + disp]
             }
             uint64_t start = i;
-            if (start >= 1 && code[start - 1] == 0xf2) // bnd
-                --start;
+            if (start >= 1 && (code[start - 1] == 0xf2 || (machine == 62 && code[start - 1] == 0x48)))
+                --start; // bnd, or the REX.W of a one-line wrapper on Windows
             if (start >= 4 && (le32(start - 4) == 0xfa1e0ff3u || le32(start - 4) == 0xfb1e0ff3u)) // endbr
                 start -= 4;
-            record(slot, start);
+            found(slot, address + start);
         }
     } else if (machine == 183) {
         for (uint64_t i = (4 - address % 4) % 4; i + 8 <= size; i += 4) {
             const uint32_t adrp = le32(i), ldr = le32(i + 4);
-            if ((adrp & 0x9f00001fu) != 0x90000010u || (ldr & 0xffc003ffu) != 0xf9400211u)
-                continue; // adrp x16, page ; ldr x17, [x16, #offset]
+            // adrp x16, page ; ldr x17, [x16, #offset]. Windows loads into x16.
+            if ((adrp & 0x9f00001fu) != 0x90000010u || (ldr & 0xffc003feu) != 0xf9400210u)
+                continue;
             uint64_t pages = (static_cast<uint64_t>((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
             pages = (pages ^ 0x100000) - 0x100000; // sign-extend 21 bits
             const uint64_t slot = ((address + i) & ~0xfffULL) + pages * 4096 + ((ldr >> 10) & 0xfff) * 8;
-            record(slot, i >= 4 && le32(i - 4) == 0xd503245fu ? i - 4 : i); // bti c
+            found(slot, address + (i >= 4 && le32(i - 4) == 0xd503245fu ? i - 4 : i)); // bti c
         }
     }
 }
@@ -660,7 +656,11 @@ void resolveGotAndPlt(const ByteReader &r, bool is64, bool isLe, uint16_t machin
         if (size == 0 || !r.inRange(offset, size) || size > r.size() - scanned)
             return;
         scanned += size;
-        findPltStubs(r, offset, size, address, machine, out.gotBase, alignedOnly, gotSlots, out);
+        findImportJumps(r, offset, size, address, machine, out.gotBase, [&](uint64_t slot, uint64_t start) {
+            const auto it = gotSlots.constFind(slot);
+            if (it != gotSlots.constEnd() && out.symbols[*it].pltAddress == 0 && (!alignedOnly || start % 8 == 0))
+                out.symbols[*it].pltAddress = start;
+        });
     };
     for (const auto &sec : out.sections)
         if (sec.executable && sec.name.startsWith(QLatin1String(".plt")))
@@ -1458,6 +1458,225 @@ bool peRvaToOffset(uint64_t rva, const QVector<BinarySection> &sections, uint64_
     return false;
 }
 
+// What is left of the per-file limits on symbols.
+struct SymbolBudget {
+    uint64_t symbols = kMaxSymbolsPerFile;
+    uint64_t nameBytes = kMaxSymbolNameBytes;
+    uint64_t demangledBytes = kMaxSymbolNameBytes;
+
+    bool take(uint64_t cost) {
+        if (symbols == 0 || cost > nameBytes)
+            return false;
+        --symbols;
+        nameBytes -= cost;
+        return true;
+    }
+};
+
+// The COFF symbol table. MSVC keeps names in a separate PDB, but MinGW and Go
+// leave them here until the file is stripped.
+void parseCoffSymbols(const ByteReader &r, uint32_t tableOffset, uint32_t declared, bool is32BitX86,
+                      SymbolBudget &budget, ParsedBinary &out) {
+    constexpr uint64_t kEntrySize = 18;
+    if (tableOffset == 0 || tableOffset >= r.size())
+        return;
+    const uint64_t count = std::min<uint64_t>(declared, (r.size() - tableOffset) / kEntrySize);
+    const uint64_t strings = tableOffset + static_cast<uint64_t>(declared) * kEntrySize;
+
+    QSet<uint64_t> exported;
+    for (const auto &sym : out.symbols)
+        if (sym.kind == QLatin1String("Export") && sym.address != 0)
+            exported.insert(sym.address);
+
+    uint8_t auxiliary = 0;
+    for (uint64_t i = 0; i < count; i += 1 + static_cast<uint64_t>(auxiliary)) {
+        const uint64_t off = tableOffset + i * kEntrySize;
+        uint32_t zeroes = 0, nameOffset = 0, value = 0;
+        uint16_t section = 0;
+        uint8_t storage = 0;
+        r.u32(off, &zeroes);
+        r.u32(off + 4, &nameOffset);
+        r.u32(off + 8, &value);
+        r.u16(off + 12, &section);
+        r.u8(off + 16, &storage);
+        r.u8(off + 17, &auxiliary);
+        // Externals and statics that live in a section. The rest are file names,
+        // absolute values and records for the debugger.
+        if ((storage != 2 && storage != 3) || section == 0 || section > out.sections.size())
+            continue;
+        const QString rawName = zeroes == 0
+            ? (nameOffset >= 4 ? r.cstring(strings + nameOffset, kMaxNameLength) : QString())
+            : r.cstring(off, 8);
+        // ".text" and the like name sections; __imp_ names are the imports again.
+        if (rawName.isEmpty() || rawName.startsWith(QChar('.')) || rawName.startsWith(QLatin1String("__imp_")))
+            continue;
+        const BinarySection &sec = out.sections[section - 1];
+        BinarySymbol sym;
+        sym.address = sec.virtualAddress + value;
+        if (exported.contains(sym.address))
+            continue;
+        if (!budget.take(static_cast<uint64_t>(rawName.size())))
+            return;
+        // 32-bit Windows puts an underscore in front of C names, like Mach-O.
+        const QString plainName = is32BitX86 ? withoutMachOUnderscore(rawName) : rawName;
+        sym.rawName = rawName;
+        sym.name = demangleWithin(plainName, &budget.demangledBytes);
+        if (sym.name == plainName)
+            sym.name = rawName;
+        sym.kind = "Symbol";
+        sym.binding = storage == 2 ? "GLOBAL" : "LOCAL";
+        sym.type = sec.executable ? "FUNC" : "OBJECT";
+        sym.section = sec.name;
+        out.symbols.append(sym);
+    }
+}
+
+// The exception directory lists the extent of nearly every function in 64-bit
+// code, names or no names: the system needs it to unwind the stack. Functions
+// that no symbol names are listed as sub_<address>.
+void parsePeFunctionTable(const ByteReader &r, uint16_t machine, uint32_t tableRva, uint32_t tableSize,
+                          uint64_t imageBase, SymbolBudget &budget, ParsedBinary &out) {
+    const bool arm64 = machine == 0xaa64;
+    if (machine != 0x8664 && !arm64)
+        return;
+    uint64_t table = 0;
+    if (!peRvaToOffset(tableRva, out.sections, imageBase, &table) || table >= r.size())
+        return;
+    const uint64_t entrySize = arm64 ? 8 : 12;
+    const uint64_t count = std::min<uint64_t>(std::min<uint64_t>(tableSize, r.size() - table) / entrySize,
+                                              kMaxSymbolsPerFile);
+
+    QHash<uint64_t, uint64_t> sizes;
+    QVector<uint64_t> order;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t off = table + i * entrySize;
+        uint32_t begin = 0, second = 0;
+        r.u32(off, &begin);
+        r.u32(off + 4, &second);
+        uint64_t length = 0, unwind = 0;
+        if (arm64) {
+            // Either packed into the entry or the first word of the unwind record,
+            // both counted in instructions.
+            uint32_t header = 0;
+            if ((second & 3) == 1)
+                length = static_cast<uint64_t>((second >> 2) & 0x7ff) * 4;
+            else if ((second & 3) == 0 && peRvaToOffset(second, out.sections, imageBase, &unwind) && r.u32(unwind, &header))
+                length = static_cast<uint64_t>(header & 0x3ffff) * 4;
+        } else {
+            uint32_t unwindRva = 0;
+            uint8_t flags = 0;
+            r.u32(off + 8, &unwindRva);
+            if (second > begin)
+                length = second - begin;
+            // UNW_FLAG_CHAININFO: a piece of a function that starts elsewhere.
+            if (peRvaToOffset(unwindRva, out.sections, imageBase, &unwind) && r.u8(unwind, &flags) && ((flags >> 3) & 4))
+                continue;
+        }
+        if (begin == 0 || length == 0 || sizes.contains(imageBase + begin))
+            continue;
+        sizes.insert(imageBase + begin, length);
+        order.append(imageBase + begin);
+    }
+
+    QSet<uint64_t> named;
+    for (auto &sym : out.symbols) {
+        if (sym.kind == QLatin1String("Import") || sym.address == 0)
+            continue;
+        named.insert(sym.address);
+        if (sym.size == 0 && sym.type != QLatin1String("OBJECT"))
+            sym.size = sizes.value(sym.address, 0);
+    }
+
+    // Looked up per function, so walking 512 sections each time would add up.
+    QVector<const BinarySection *> code;
+    for (const auto &sec : out.sections)
+        if (sec.executable)
+            code.append(&sec);
+    std::sort(code.begin(), code.end(), [](const BinarySection *a, const BinarySection *b) {
+        return a->virtualAddress < b->virtualAddress;
+    });
+    for (uint64_t address : order) {
+        if (named.contains(address))
+            continue;
+        const auto next = std::upper_bound(code.cbegin(), code.cend(), address, [](uint64_t va, const BinarySection *s) {
+            return va < s->virtualAddress;
+        });
+        if (next == code.cbegin() || address - (*(next - 1))->virtualAddress >= (*(next - 1))->fileSize)
+            continue;
+        BinarySymbol sym;
+        sym.rawName = QStringLiteral("sub_%1").arg(address, 0, 16);
+        if (!budget.take(static_cast<uint64_t>(sym.rawName.size())))
+            return;
+        sym.name = sym.rawName;
+        sym.kind = "Symbol";
+        sym.type = "FUNC";
+        sym.section = (*(next - 1))->name;
+        sym.address = address;
+        sym.size = sizes.value(address);
+        sym.unnamed = true;
+        out.symbols.append(sym);
+    }
+}
+
+// Import thunks: "jmp [IAT slot]" stubs that calls go through when the compiler
+// did not know a function came from a DLL.
+void findPeThunks(const ByteReader &r, uint16_t machine, ParsedBinary &out) {
+    const uint16_t elfMachine = machine == 0x8664 ? 62 : (machine == 0x014c ? 3 : (machine == 0xaa64 ? 183 : 0));
+    QHash<uint64_t, int> gotSlots;
+    for (int i = 0; i < out.symbols.size(); ++i)
+        if (out.symbols[i].kind == QLatin1String("Import") && out.symbols[i].address != 0)
+            gotSlots.insert(out.symbols[i].address, i);
+    if (elfMachine == 0 || gotSlots.isEmpty())
+        return;
+
+    // A function can also end in such a jump. Only an address that something
+    // calls is a stub.
+    uint64_t scanned = 0;
+    QVector<const BinarySection *> code;
+    for (const auto &sec : out.sections) {
+        if (!sec.executable || sec.fileSize == 0 || !r.inRange(sec.fileOffset, sec.fileSize)
+            || sec.fileSize > r.size() - scanned)
+            continue;
+        scanned += sec.fileSize;
+        code.append(&sec);
+    }
+    QHash<uint64_t, uint64_t> stubs; // start -> slot
+    for (const BinarySection *sec : code)
+        findImportJumps(r, sec->fileOffset, sec->fileSize, sec->virtualAddress, elfMachine, 0,
+                        [&](uint64_t slot, uint64_t start) {
+                            if (gotSlots.contains(slot))
+                                stubs.insert(start, slot);
+                        });
+    if (stubs.isEmpty())
+        return;
+    for (const BinarySection *sec : code) {
+        const uint64_t step = machine == 0xaa64 ? 4 : 1;
+        for (uint64_t i = 0; i + 5 <= sec->fileSize || (step == 4 && i + 4 <= sec->fileSize); i += step) {
+            const uint64_t off = sec->fileOffset + i;
+            uint32_t word = 0;
+            uint64_t target = 0;
+            if (step == 4) {
+                r.u32(off, &word);
+                if ((word & 0xfc000000u) != 0x94000000u) // bl
+                    continue;
+                const uint64_t words = ((word & 0x3ffffffu) ^ 0x2000000u) - 0x2000000ULL;
+                target = sec->virtualAddress + i + words * 4;
+            } else {
+                if (r.raw()[off] != 0xe8) // call rel32
+                    continue;
+                r.u32(off + 1, &word);
+                target = sec->virtualAddress + i + 5 + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(word)));
+            }
+            const auto stub = stubs.constFind(target);
+            if (stub == stubs.constEnd())
+                continue;
+            BinarySymbol &sym = out.symbols[gotSlots.value(*stub)];
+            if (sym.pltAddress == 0)
+                sym.pltAddress = target;
+        }
+    }
+}
+
 void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     ByteReader r(data, size, true);
     uint64_t entropyBudget = kEntropyBudgetBytes;
@@ -1571,15 +1790,13 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     };
 
     // Import Directory Table (Directory 1) + imphash collection.
-    uint64_t demangledByteBudget = kMaxSymbolNameBytes;
+    SymbolBudget budget;
     QCryptographicHash impHash(QCryptographicHash::Md5);
     bool hasImpHashEntry = false;
     bool importsTruncated = false;
     // Set when a per-DLL or descriptor cap cut the list short. Unlike
     // importsTruncated it does not stop the walk, so later DLLs still show.
     bool importsCapped = false;
-    uint64_t symbolBudget = kMaxSymbolsPerFile;
-    uint64_t nameByteBudget = kMaxSymbolNameBytes;
     QSet<QString> seenLibraries;
     uint32_t impRva = 0, impSize = 0;
     if (readDataDir(1, &impRva, &impSize)) {
@@ -1659,19 +1876,17 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         uint64_t hintNameOff = 0;
                         if (peRvaToOffset(val & 0x7fffffffULL, out.sections, imageBase, &hintNameOff))
                             sym.rawName = r.cstring(hintNameOff + 2, 256);
-                        sym.name = demangleWithin(sym.rawName, &demangledByteBudget);
+                        sym.name = demangleWithin(sym.rawName, &budget.demangledBytes);
                         sym.type = "FUNC";
                     }
                     if (!sym.rawName.isEmpty()) {
                         const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
                                                 + static_cast<uint64_t>(sym.name.size())
                                                 + static_cast<uint64_t>(dllName.size());
-                        if (symbolBudget == 0 || nameCost > nameByteBudget) {
+                        if (!budget.take(nameCost)) {
                             importsTruncated = true;
                             break;
                         }
-                        --symbolBudget;
-                        nameByteBudget -= nameCost;
                         if (hasImpHashEntry)
                             impHash.addData(QByteArrayView(",", 1));
                         const QByteArray part = (dllBase + QLatin1Char('.') + sym.rawName.toLower()).toUtf8();
@@ -1723,17 +1938,15 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                         sym.name = QString("Ordinal #%1").arg(ordinal);
                     } else {
                         sym.rawName = rawName;
-                        sym.name = demangleWithin(rawName, &demangledByteBudget);
+                        sym.name = demangleWithin(rawName, &budget.demangledBytes);
                     }
                     sym.address = (fnRva != 0 && !isForwarder) ? (imageBase + fnRva) : 0;
                     const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
                                             + static_cast<uint64_t>(sym.name.size());
-                    if (symbolBudget == 0 || nameCost > nameByteBudget) {
+                    if (!budget.take(nameCost)) {
                         exportsTruncated = true;
                         return false;
                     }
-                    --symbolBudget;
-                    nameByteBudget -= nameCost;
                     out.symbols.append(sym);
                     return true;
                 };
@@ -1773,6 +1986,15 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
             }
         }
     }
+
+    uint32_t coffTable = 0, coffCount = 0;
+    r.u32(coffOff + 8, &coffTable);
+    r.u32(coffOff + 12, &coffCount);
+    parseCoffSymbols(r, coffTable, coffCount, machine == 0x014c, budget, out);
+    uint32_t pdataRva = 0, pdataSize = 0;
+    if (readDataDir(3, &pdataRva, &pdataSize))
+        parsePeFunctionTable(r, machine, pdataRva, pdataSize, imageBase, budget, out);
+    findPeThunks(r, machine, out);
 
     const bool dep = (dllChars & 0x0100) != 0;
     const bool cfg = (dllChars & 0x4000) != 0;

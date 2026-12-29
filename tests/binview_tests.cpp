@@ -2037,6 +2037,64 @@ private slots:
                      .disassemble(0x4003a0).error.isEmpty());
     }
 
+    void namesFunctionsInWindowsFiles() {
+        QByteArray pe = synth::buildPe64WithFunctions();
+        auto parse = [&pe] {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(pe.constData()), pe.size());
+        };
+        auto list = [](const ParsedBinary &p) {
+            QStringList out;
+            for (const auto &s : p.symbols)
+                out.append(QStringList{s.kind, s.type, s.rawName, QString::number(s.address, 16),
+                                       QString::number(s.size, 16), QString::number(s.pltAddress, 16)}.join(' '));
+            return out;
+        };
+        const ParsedBinary p = parse();
+        QCOMPARE(list(p), (QStringList{
+            "Import FUNC ExitProcess 140002040 0 140001040", // not the jump at 0x1025
+            "Export FUNC HelloExport 140001010 8 0",
+            "Symbol FUNC helper 140001080 10 0",
+            "Symbol OBJECT a_long_global_name 140002010 0 0",
+            "Symbol FUNC sub_140001020 140001020 b 0"}));
+
+        const Disassembler dis(reinterpret_cast<const uint8_t *>(pe.constData()), pe.size(), p);
+        uint64_t address = 0;
+        QVERIFY(dis.resolve("sub_140001020", &address));
+        const Disassembly d = dis.disassemble(address);
+        QCOMPARE(d.lines.size(), 2);
+        QCOMPARE(d.lines[0].comment, QString("ExitProcess"));
+        QCOMPARE(d.lines[1].comment, QString("ExitProcess"));
+
+        // Made-up names move with the code and are no change.
+        ParsedBinary moved = p;
+        moved.symbols.last().rawName = "sub_140001030";
+        const auto *bytes = reinterpret_cast<const uint8_t *>(pe.constData());
+        QVERIFY(diffBinaries(p, moved, bytes, pe.size(), bytes, pe.size()).entries.isEmpty());
+
+        // Same layout on ARM64: 8-byte entries, stub through x16, bl.
+        putU16(pe, 0x84, 0xaa64);
+        putU32(pe, 0x220, 0x94000008u);  // bl 0x1040
+        putU32(pe, 0x224, 0xd65f03c0u);  // ret
+        putU32(pe, 0x240, 0xb0000010u);  // adrp x16, 0x2000
+        putU32(pe, 0x244, 0xf9402210u);  // ldr x16, [x16, #0x40]
+        putU32(pe, 0x248, 0xd61f0200u);  // br x16
+        putU32(pe, 0x98 + 116 + 3 * 8, 16);
+        putU32(pe, 0x680, 0x1020);
+        putU32(pe, 0x684, (2u << 2) | 1u); // packed, 2 instructions
+        putU32(pe, 0x688, 0x1060);
+        putU32(pe, 0x68c, 0x22c8);         // unwind record, 4 instructions
+        putU32(pe, 0x6c8, 4);
+        const QStringList arm = list(parse());
+        QVERIFY(arm.contains("Import FUNC ExitProcess 140002040 0 140001040"));
+        QVERIFY(arm.contains("Symbol FUNC sub_140001020 140001020 8 0"));
+        QVERIFY(arm.contains("Symbol FUNC sub_140001060 140001060 10 0"));
+
+        // Counts far past the end of the file.
+        putU32(pe, 0x90, 0xffffffffu);
+        putU32(pe, 0x98 + 116 + 3 * 8, 0xffffffffu);
+        QVERIFY(parse().valid);
+    }
+
     void marksRiskyImports() {
         QVERIFY(!riskOfImport("gets").isEmpty());
         QCOMPARE(riskOfImport("__isoc23_scanf"), riskOfImport("scanf"));

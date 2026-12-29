@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.6.0" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.7.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -48,8 +48,9 @@ Print only the section and segment tables.
 .TP
 .B \-\-symbols
 Print the full demangled import, export and symbol tables. An ELF import also
-shows its PLT stub and GOT slot, and functions that are often misused are
-marked with the reason.
+shows its PLT stub and GOT slot, a PE import the stub that calls go through, and functions that are often misused are
+marked with the reason. In 64\-bit PE files functions without a name are listed
+as sub_ and their address, taken from the exception directory.
 .TP
 .B \-\-strings
 Print extracted ASCII and UTF\-16LE strings, each followed by the addresses of

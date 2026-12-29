@@ -123,6 +123,46 @@ inline QByteArray buildSyntheticPe64() {
     return pe;
 }
 
+// The PE32+ file above with code: an unnamed function at 0x1020 that calls
+// ExitProcess through a stub at 0x1040 and ends in a jump through the same slot,
+// a chained piece of it at 0x1060, unwind data and two COFF symbols.
+inline QByteArray buildPe64WithFunctions() {
+    QByteArray pe = buildSyntheticPe64();
+    const QByteArray body = QByteArray::fromHex("e81b000000" "ff2515100000"); // call 0x1040 ; jmp [0x2040]
+    std::memcpy(pe.data() + 0x220, body.constData(), static_cast<size_t>(body.size()));
+    const QByteArray stub = QByteArray::fromHex("ff25fa0f0000"); // jmp [0x2040]
+    std::memcpy(pe.data() + 0x240, stub.constData(), static_cast<size_t>(stub.size()));
+
+    putU32(pe, 0x98 + 112 + 3 * 8, 0x2280); // Exception directory, file 0x680
+    putU32(pe, 0x98 + 116 + 3 * 8, 48);
+    const uint32_t functions[4][3] = {
+        {0x1010, 0x1018, 0x22c0}, // HelloExport
+        {0x1020, 0x102b, 0x22c0},
+        {0x1060, 0x1070, 0x22c4}, // chained
+        {0x1080, 0x1090, 0x22c0}, // helper
+    };
+    for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 3; ++k)
+            putU32(pe, 0x680 + i * 12 + k * 4, functions[i][k]);
+    pe[0x6c0] = 0x01;                     // UNWIND_INFO version 1, no flags
+    pe[0x6c4] = 0x21;                     // UNW_FLAG_CHAININFO
+
+    putU32(pe, 0x8c, 0x700); // PointerToSymbolTable
+    putU32(pe, 0x90, 3);     // NumberOfSymbols
+    std::memcpy(pe.data() + 0x700, "helper", 6);
+    putU32(pe, 0x708, 0x80);
+    putU16(pe, 0x70c, 1);    // .text
+    pe[0x710] = 2;           // external
+    pe[0x711] = 1;           // one auxiliary record, which is not a symbol
+    std::memcpy(pe.data() + 0x712, "auxiliary", 9);
+    putU32(pe, 0x728, 4);    // name in the string table
+    putU32(pe, 0x72c, 0x10);
+    putU16(pe, 0x730, 2);    // .rdata
+    pe[0x734] = 3;           // static
+    std::memcpy(pe.data() + 0x73a, "a_long_global_name", 18);
+    return pe;
+}
+
 // Minimal PE32 (not PE32+) DLL. The 32-bit optional header puts ImageBase,
 // NumberOfRvaAndSizes and the data directories at different offsets, so the
 // PE32+ seed above never exercises this path. Carries a debug directory with

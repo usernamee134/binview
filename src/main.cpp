@@ -298,7 +298,7 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
             << source.left(18).leftJustified(20)
             << sym.name;
         if (sym.pltAddress != 0)
-            out << c.dim() << "  plt=" << c.reset() << hexAddress(sym.pltAddress);
+            out << c.dim() << (p.format.startsWith("PE") ? "  stub=" : "  plt=") << c.reset() << hexAddress(sym.pltAddress);
         if (sym.gotAddress != 0)
             out << c.dim() << "  got=" << c.reset() << hexAddress(sym.gotAddress);
         if (!sym.risk.isEmpty())
@@ -601,7 +601,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.6.0");
+    app.setApplicationVersion("0.7.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -933,7 +933,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.6.0");
+    app.setApplicationVersion("0.7.0");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));

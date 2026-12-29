@@ -82,7 +82,7 @@ ColumnLayout {
             property string pltGotText: {
                 var parts = []
                 if (modelData.pltHex)
-                    parts.push("PLT " + modelData.pltHex)
+                    parts.push((backend.summary.format.startsWith("PE") ? "Stub " : "PLT ") + modelData.pltHex)
                 if (modelData.gotHex)
                     parts.push("GOT " + modelData.gotHex)
                 return parts.join("  ")
