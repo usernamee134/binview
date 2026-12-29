@@ -188,6 +188,14 @@ ColumnLayout {
 
                 ToolButton {
                     visible: hasXrefs
+                    text: qsTr("Used by →")
+                    implicitHeight: 26
+                    font.pixelSize: 10
+                    onClicked: backend.showReferences(modelData.value)
+                }
+
+                ToolButton {
+                    visible: hasXrefs
                     text: "Code →"
                     implicitHeight: 26
                     font.pixelSize: 10

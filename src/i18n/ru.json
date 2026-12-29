@@ -102,5 +102,11 @@
   "Bytes": "Байты",
   "Instruction": "Инструкция",
   "Comment": "Комментарий",
-  "Refs: %1": "Ссылки: %1"
+  "Refs: %1": "Ссылки: %1",
+  "Used by \u2192": "Использования →",
+  "Used by": "Использования",
+  "Nothing in this file refers to it.": "В этом файле на это ничего не ссылается.",
+  "%n place(s)": {"one": "%n место", "few": "%n места", "many": "%n мест", "other": "%n мест"},
+  "No function, import, string or address: %1": "Нет такой функции, импорта, строки или адреса: %1",
+  "No file is open.": "Файл не открыт."
 }

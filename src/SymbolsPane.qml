@@ -198,6 +198,14 @@ ColumnLayout {
                 }
 
                 ToolButton {
+                    text: qsTr("Used by →")
+                    implicitHeight: 26
+                    font.pixelSize: 10
+                    enabled: Boolean(modelData.rawName) && modelData.rawName !== ""
+                    onClicked: backend.showReferences(modelData.rawName)
+                }
+
+                ToolButton {
                     text: "Code →"
                     implicitHeight: 26
                     font.pixelSize: 10

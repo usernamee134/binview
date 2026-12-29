@@ -102,5 +102,11 @@
   "Bytes": "Bytes",
   "Instruction": "Instruktion",
   "Comment": "Kommentar",
-  "Refs: %1": "Referencer: %1"
+  "Refs: %1": "Referencer: %1",
+  "Used by \u2192": "Brugt af →",
+  "Used by": "Brugt af",
+  "Nothing in this file refers to it.": "Intet i denne fil henviser til den.",
+  "%n place(s)": {"one": "%n sted", "other": "%n steder"},
+  "No function, import, string or address: %1": "Ingen funktion, import, streng eller adresse: %1",
+  "No file is open.": "Ingen fil er åben."
 }

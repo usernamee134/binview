@@ -80,6 +80,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString disassemblyTitle READ disassemblyTitle NOTIFY disassemblyChanged)
     Q_PROPERTY(QString disassemblyError READ disassemblyError NOTIFY disassemblyChanged)
     Q_PROPERTY(bool canDisassembleBack READ canDisassembleBack NOTIFY disassemblyChanged)
+    Q_PROPERTY(QVariantList references READ references NOTIFY referencesChanged)
+    Q_PROPERTY(QString referencesTitle READ referencesTitle NOTIFY referencesChanged)
+    Q_PROPERTY(QString referencesError READ referencesError NOTIFY referencesChanged)
     Q_PROPERTY(QStringList recentFiles READ recentFiles NOTIFY recentFilesChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY feedbackChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY feedbackChanged)
@@ -127,6 +130,9 @@ public:
     QString disassemblyTitle() const { return m_disassemblyTitle; }
     QString disassemblyError() const { return m_disassemblyError; }
     bool canDisassembleBack() const { return !m_disassemblyHistory.isEmpty(); }
+    QVariantList references() const { return m_references; }
+    QString referencesTitle() const { return m_referencesTitle; }
+    QString referencesError() const { return m_referencesError; }
 
     QStringList recentFiles() const { return m_recentFiles; }
     QString errorMessage() const { return m_errorMessage; }
@@ -142,6 +148,7 @@ public:
     Q_INVOKABLE QVariantMap inspectOffset(qulonglong offset) const;
     Q_INVOKABLE bool disassemble(const QString &expr);
     Q_INVOKABLE void disassembleBack();
+    Q_INVOKABLE void showReferences(const QString &expr);
     Q_INVOKABLE void copyText(const QString &text, const QString &label = {});
     Q_INVOKABLE void copyHexRow(int row, const QString &style);
     Q_INVOKABLE void copyJsonSummary();
@@ -160,6 +167,8 @@ signals:
     void hexJumpRequested(int row);
     void searchChanged();
     void disassemblyChanged();
+    void referencesChanged();
+    void referencesReady();
     void recentFilesChanged();
     void feedbackChanged();
 
@@ -212,6 +221,9 @@ private:
     QString m_disassemblyError;
     uint64_t m_disassemblyAddress = 0;
     QVector<uint64_t> m_disassemblyHistory;
+    QVariantList m_references;
+    QString m_referencesTitle;
+    QString m_referencesError;
 
     QStringList m_recentFiles;
     QString m_errorMessage;

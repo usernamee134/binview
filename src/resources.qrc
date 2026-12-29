@@ -9,6 +9,7 @@
         <file alias="CompactField.qml">CompactField.qml</file>
         <file alias="DisasmPane.qml">DisasmPane.qml</file>
         <file alias="HelpOverlay.qml">HelpOverlay.qml</file>
+        <file alias="ReferencesOverlay.qml">ReferencesOverlay.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/ru.json">i18n/ru.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>

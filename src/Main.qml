@@ -18,6 +18,7 @@ ApplicationWindow {
     Material.roundedScale: theme.radius
 
     property bool helpVisible: false
+    property bool referencesVisible: false
 
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; onActivated: Qt.quit() }
@@ -56,7 +57,9 @@ ApplicationWindow {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
         onActivated: {
-            if (win.helpVisible)
+            if (win.referencesVisible)
+                win.referencesVisible = false
+            else if (win.helpVisible)
                 win.helpVisible = false
         }
     }
@@ -453,6 +456,17 @@ ApplicationWindow {
         HelpOverlay {
             visible: win.helpVisible
             onCloseRequested: win.helpVisible = false
+        }
+
+        ReferencesOverlay {
+            visible: win.referencesVisible
+            onCloseRequested: win.referencesVisible = false
+        }
+
+        Connections {
+            target: backend
+            function onReferencesReady() { win.referencesVisible = true }
+            function onBinaryChanged() { win.referencesVisible = false }
         }
     }
 }

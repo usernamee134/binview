@@ -806,6 +806,30 @@ void Backend::disassembleBack() {
         showDisassembly(m_disassemblyHistory.takeLast());
 }
 
+void Backend::showReferences(const QString &expr) {
+    m_references.clear();
+    m_referencesTitle.clear();
+    m_referencesError.clear();
+    uint64_t address = 0;
+    if (!m_parsed.valid) {
+        m_referencesError = tr("No file is open.");
+    } else if (!disassembler().resolveReferenced(expr, &address)) {
+        m_referencesError = tr("No function, import, string or address: %1").arg(expr);
+    } else {
+        const ReferenceList list = disassembler().references(address);
+        m_referencesTitle = list.title;
+        m_referencesError = list.error;
+        for (const auto &ref : list.references)
+            m_references.append(QVariantMap{{"addressHex", formatHex64(ref.address)},
+                                            {"kind", ref.kindName()},
+                                            {"place", ref.place}});
+        if (list.truncated)
+            m_referencesTitle += QStringLiteral(" (more follow)");
+    }
+    emit referencesChanged();
+    emit referencesReady();
+}
+
 const Disassembler &Backend::disassembler() {
     if (!m_disassembler)
         m_disassembler = std::make_unique<Disassembler>(rawData(), m_mappedSize, m_parsed);
@@ -841,6 +865,12 @@ void Backend::clearDisassembly() {
     m_disassemblyAddress = 0;
     m_disassemblyHistory.clear();
     emit disassemblyChanged();
+    if (!m_references.isEmpty() || !m_referencesTitle.isEmpty() || !m_referencesError.isEmpty()) {
+        m_references.clear();
+        m_referencesTitle.clear();
+        m_referencesError.clear();
+        emit referencesChanged();
+    }
 }
 
 QVariantMap Backend::summary() const {
