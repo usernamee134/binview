@@ -158,6 +158,12 @@ QString demangleWithin(const QString &raw, uint64_t *budget) {
     return ok ? QString::fromStdString(sink.text) : raw;
 }
 
+// The name a symbol would carry in an ELF file. Mach-O puts an underscore in
+// front of every C-level name, so main is _main and _ZN3foo is __ZN3foo.
+QString withoutMachOUnderscore(const QString &raw) {
+    return raw.startsWith(QChar('_')) ? raw.mid(1) : raw;
+}
+
 // Section entropy is a heuristic ("is this section packed?"), so a sample
 // answers it as well as the whole section does -- and it has to be a sample,
 // because a 256 KiB section header table can declare 4096 sections that each
@@ -1721,6 +1727,175 @@ MachOImageKind classifyMachOMagic(const uint8_t *data, size_t size, uint64_t off
     return {};
 }
 
+// LC_SYMTAB, with offsets relative to the slice.
+struct MachOSymtab {
+    uint32_t symOffset = 0, symCount = 0, strOffset = 0, strSize = 0;
+};
+
+// Reads the nlist table and judges what follows from it. sectionFlags runs
+// parallel to out.sections, and dylibs holds every load command in order,
+// duplicates included, because imports name their library by that position.
+void parseMachOSymbols(const ByteReader &r, bool is64, uint32_t fileType, uint32_t headerFlags,
+                       const MachOSymtab &table, const QVector<uint32_t> &sectionFlags,
+                       const QStringList &dylibs, ParsedBinary &out) {
+    const uint64_t entrySize = is64 ? 16 : 12;
+    const bool twoLevel = (headerFlags & 0x80u) != 0; // MH_TWOLEVEL
+    const bool isObject = fileType == 1;
+    uint64_t nameByteBudget = kMaxSymbolNameBytes;
+    uint64_t demangledByteBudget = kMaxSymbolNameBytes;
+    bool sawSymbol = false, hasCanary = false, hasFortify = false;
+
+    const uint64_t strSize = table.strOffset < r.size()
+        ? std::min<uint64_t>(table.strSize, r.size() - table.strOffset) : 0;
+    const uint64_t count = table.symOffset < r.size()
+        ? std::min<uint64_t>(table.symCount, (r.size() - table.symOffset) / entrySize) : 0;
+
+    for (uint64_t i = 0; i < count && out.symbols.size() < static_cast<qsizetype>(kMaxSymbolsPerFile); ++i) {
+        const uint64_t off = table.symOffset + i * entrySize;
+        uint32_t strx = 0;
+        uint8_t type = 0, sect = 0;
+        uint16_t desc = 0;
+        uint64_t value = 0;
+        r.u32(off, &strx);
+        r.u8(off + 4, &type);
+        r.u8(off + 5, &sect);
+        r.u16(off + 6, &desc);
+        if (is64) {
+            r.u64(off + 8, &value);
+        } else {
+            uint32_t v32 = 0;
+            r.u32(off + 8, &v32);
+            value = v32;
+        }
+        if ((type & 0xe0) != 0) // N_STAB: debugger records, not symbols
+            continue;
+        if (strx == 0 || strx >= strSize)
+            continue;
+        const QString rawName = r.cstring(table.strOffset + strx,
+                                          std::min<uint64_t>(strSize - strx, kMaxNameLength));
+        if (rawName.isEmpty())
+            continue;
+        const uint64_t nameCost = static_cast<uint64_t>(rawName.size());
+        if (nameCost > nameByteBudget)
+            break;
+        nameByteBudget -= nameCost;
+        sawSymbol = true;
+
+        const uint8_t kind = type & 0x0e;
+        const bool external = (type & 0x01) != 0;
+        const bool privateExternal = (type & 0x10) != 0;
+        // A tentative definition is an undefined symbol with its size as value.
+        const bool isCommon = kind == 0x0 && external && isObject && value != 0;
+        const bool isImport = (kind == 0x0 && !isCommon) || kind == 0xc; // N_UNDF, N_PBUD
+
+        const QString plainName = withoutMachOUnderscore(rawName);
+        if (plainName == "__stack_chk_fail" || plainName == "__stack_chk_guard")
+            hasCanary = true;
+        if (isImport && plainName.size() > 6
+            && plainName.startsWith(QLatin1String("__")) && plainName.endsWith(QLatin1String("_chk")))
+            hasFortify = true;
+
+        BinarySymbol sym;
+        sym.rawName = rawName;
+        sym.name = demangleWithin(plainName, &demangledByteBudget);
+        if (sym.name == plainName) // nothing to demangle: show it as nm does
+            sym.name = rawName;
+        const bool weak = (desc & (isImport ? 0x40 : 0x80)) != 0; // N_WEAK_REF, N_WEAK_DEF
+        sym.binding = !external ? "LOCAL" : (weak && !isCommon ? "WEAK" : "GLOBAL");
+        sym.type = "NOTYPE";
+
+        if (isImport) {
+            sym.kind = "Import";
+            sym.section = "UND";
+            const int ordinal = desc >> 8;
+            if (twoLevel && !isObject && ordinal >= 1 && ordinal <= dylibs.size())
+                sym.library = dylibs[ordinal - 1].section(QChar('/'), -1);
+        } else {
+            sym.kind = (external && !privateExternal && !isObject) ? "Export" : "Symbol";
+            if (isCommon) {
+                sym.type = "OBJECT";
+                sym.section = "COMMON";
+                sym.size = value;
+            } else if (kind == 0x2) { // N_ABS
+                sym.section = "ABS";
+                sym.address = value;
+            } else if (kind == 0xa) { // N_INDR: value is the name it stands for
+                sym.section = "INDIRECT";
+            } else {
+                sym.address = value;
+                if (sect >= 1 && sect <= out.sections.size()) {
+                    const uint32_t flags = sectionFlags[sect - 1];
+                    const uint32_t sectionType = flags & 0xff;
+                    sym.section = out.sections[sect - 1].name;
+                    // nlist has no symbol type. What the section holds is the
+                    // next best thing.
+                    if (flags & 0x80000400u) // S_ATTR_PURE_ / SOME_INSTRUCTIONS
+                        sym.type = "FUNC";
+                    else if (sectionType >= 0x11 && sectionType <= 0x15)
+                        sym.type = "TLS";
+                    else
+                        sym.type = "OBJECT";
+                } else {
+                    sym.section = "UNKNOWN";
+                }
+            }
+        }
+        out.symbols.append(sym);
+    }
+
+    const QString unknown = "No symbol table could be read, so its use cannot be determined.";
+    out.mitigations.append({
+        "Stack Canary",
+        hasCanary ? "Enabled" : (sawSymbol ? "Not Found" : "Unknown"),
+        hasCanary ? "good" : (sawSymbol ? "warn" : "info"),
+        hasCanary ? "References ___stack_chk_fail / ___stack_chk_guard."
+                  : (sawSymbol ? "No stack smash protector symbols detected (-fstack-protector-strong)." : unknown)
+    });
+    out.mitigations.append({
+        "FORTIFY",
+        hasFortify ? "Enabled" : (sawSymbol ? "Not Found" : "Unknown"),
+        hasFortify ? "good" : "info",
+        hasFortify ? "Fortified *_chk libc wrappers imported."
+                   : (sawSymbol ? "No fortified *_chk wrappers detected (-D_FORTIFY_SOURCE)." : unknown)
+    });
+}
+
+// The program counter in LC_UNIXTHREAD, how executables named their entry point
+// before LC_MAIN. The command is a list of (flavor, word count, registers).
+bool readMachOThreadEntry(const ByteReader &r, uint64_t cmdOffset, uint32_t cmdsize,
+                          uint32_t cpuType, uint64_t *entry) {
+    uint32_t wantedFlavor = 0;
+    uint64_t pcWord = 0;
+    bool wide = false;
+    switch (cpuType) {
+    case 7: wantedFlavor = 1; pcWord = 10; break;                       // x86: eip
+    case 0x01000007: wantedFlavor = 4; pcWord = 32; wide = true; break; // x86-64: rip
+    case 12: wantedFlavor = 1; pcWord = 15; break;                      // ARM: pc
+    case 0x0100000c: wantedFlavor = 6; pcWord = 64; wide = true; break; // ARM64: pc
+    default: return false;
+    }
+    uint64_t at = 8;
+    while (at + 8 <= cmdsize) {
+        uint32_t flavor = 0, words = 0;
+        r.u32(cmdOffset + at, &flavor);
+        r.u32(cmdOffset + at + 4, &words);
+        at += 8;
+        if (words > (cmdsize - at) / 4)
+            return false;
+        if (flavor == wantedFlavor && pcWord + (wide ? 2 : 1) <= words) {
+            if (wide)
+                return r.u64(cmdOffset + at + pcWord * 4, entry);
+            uint32_t pc = 0;
+            if (!r.u32(cmdOffset + at + pcWord * 4, &pc))
+                return false;
+            *entry = pc;
+            return true;
+        }
+        at += static_cast<uint64_t>(words) * 4;
+    }
+    return false;
+}
+
 // Parses one thin Mach-O image: the whole file when it was not fat, or a single
 // slice of a fat container. The reader is built over just [sliceOffset,
 // sliceOffset + sliceSize), so every load command, section entry and name is
@@ -1776,6 +1951,11 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
     bool hasBase = false;
     uint64_t mainEntryOff = 0;
     bool hasMain = false;
+    uint64_t threadEntry = 0;
+    bool hasThreadEntry = false;
+    MachOSymtab symtab;
+    QVector<uint32_t> sectionFlags;
+    QStringList dylibs;
 
     constexpr uint32_t kMaxMachOSections = 4096;
     QSet<QString> seenLibraries;
@@ -1872,13 +2052,18 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
                 if (sec.fileSize > 0 && r.inRange(sOff, sec.fileSize))
                     sec.entropy = budgetedSectionEntropy(data, sec.fileOffset, sec.fileSize, &entropyBudget);
                 out.sections.append(sec);
+                sectionFlags.append(sFlags);
                 secCur += sectionSize;
             }
-        } else if ((cmd == 0x0c || cmd == 0x80000018 || cmd == 0x8000001f) && cmdsize >= 24) { // LC_LOAD_DYLIB etc.
+        } else if (cmd == 0x0c || cmd == 0x80000018 || cmd == 0x8000001f
+                   || cmd == 0x20 || cmd == 0x80000023) {
+            // LC_LOAD_DYLIB, then its WEAK, REEXPORT, LAZY and UPWARD variants.
             uint32_t strOff = 0;
-            if (r.u32(cur + 8, &strOff) && strOff >= 24 && strOff < cmdsize) {
+            dylibs.append(QString()); // keeps its position even if unreadable
+            if (cmdsize >= 24 && r.u32(cur + 8, &strOff) && strOff >= 24 && strOff < cmdsize) {
                 const QString dylib = r.cstring(cur + strOff,
                                                 std::min<uint64_t>(cmdsize - strOff, kMaxNameLength));
+                dylibs.last() = dylib;
                 if (!dylib.isEmpty() && !seenLibraries.contains(dylib)) {
                     seenLibraries.insert(dylib);
                     out.neededLibraries.append(dylib);
@@ -1887,12 +2072,21 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
         } else if (cmd == 0x80000028 && cmdsize >= 24) { // LC_MAIN
             r.u64(cur + 8, &mainEntryOff);
             hasMain = true;
+        } else if (cmd == 0x05) { // LC_UNIXTHREAD
+            hasThreadEntry = readMachOThreadEntry(r, cur, cmdsize, cpuType, &threadEntry);
+        } else if (cmd == 0x02 && cmdsize >= 24) { // LC_SYMTAB
+            r.u32(cur + 8, &symtab.symOffset);
+            r.u32(cur + 12, &symtab.symCount);
+            r.u32(cur + 16, &symtab.strOffset);
+            r.u32(cur + 20, &symtab.strSize);
         }
         cur += cmdsize;
     }
 
     if (hasMain)
         out.entryPoint = out.imageBase + mainEntryOff;
+    else if (hasThreadEntry)
+        out.entryPoint = threadEntry; // an address, not an offset
 
     const bool pie = (flags & 0x00200000u) != 0;
     const bool allowStackExec = (flags & 0x00020000u) != 0;
@@ -1909,6 +2103,7 @@ void parseMachOImage(const uint8_t *data, uint64_t sliceOffset, uint64_t sliceSi
                             "Absence of MH_ALLOW_STACK_EXECUTION keeps the stack non-executable."});
     out.mitigations.append({"NX Heap", noHeapExec ? "Enabled" : "Default", noHeapExec ? "good" : "info",
                             "MH_NO_HEAP_EXECUTION marks heap pages non-executable."});
+    parseMachOSymbols(r, is64, fileType, flags, symtab, sectionFlags, dylibs, out);
 }
 
 // A fat (universal) container's header, once it has been checked. tableEnd is
@@ -2246,11 +2441,11 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
     QVector<std::pair<uint64_t, uint64_t>> dataWindows;
 
     for (const auto &sec : out.sections) {
-        if (sec.name == ".go.buildinfo") {
+        if (sec.name == ".go.buildinfo" || sec.name == "__go_buildinfo") {
             goBuildinfoSection = true;
             goBlobOff = sec.fileOffset;
             goBlobLen = sec.fileSize;
-        } else if (sec.name == ".gopclntab" || sec.name == ".go.func" || sec.name == ".go.type") {
+        } else if (sec.name == ".gopclntab" || sec.name == "__gopclntab" || sec.name == ".go.func" || sec.name == ".go.type") {
             goPclntab = true;
         } else if (sec.name == ".note.go.buildid") {
             goBuildIdSection = true;
@@ -2280,21 +2475,23 @@ void detectToolchain(const uint8_t *data, size_t size, ParsedBinary &out) {
     }
 
     bool goRuntimeSymbol = false, rustMangled = false, rustRuntimeSymbol = false;
+    const bool isMachO = out.format.startsWith(QLatin1String("Mach-O"));
     for (const auto &sym : out.symbols) {
+        const QString rawName = isMachO ? withoutMachOUnderscore(sym.rawName) : sym.rawName;
         if (!goRuntimeSymbol
-            && (sym.rawName == QLatin1String("runtime.main")
-                || sym.rawName == QLatin1String("runtime.goexit")
-                || sym.rawName == QLatin1String("go:buildid"))) {
+            && (rawName == QLatin1String("runtime.main")
+                || rawName == QLatin1String("runtime.goexit")
+                || rawName == QLatin1String("go:buildid"))) {
             goRuntimeSymbol = true;
         }
         if (!rustRuntimeSymbol
-            && (sym.rawName == QLatin1String("rust_begin_unwind")
-                || sym.rawName == QLatin1String("rust_eh_personality")
-                || sym.rawName == QLatin1String("__rust_alloc")
-                || sym.rawName == QLatin1String("__rust_probestack"))) {
+            && (rawName == QLatin1String("rust_begin_unwind")
+                || rawName == QLatin1String("rust_eh_personality")
+                || rawName == QLatin1String("__rust_alloc")
+                || rawName == QLatin1String("__rust_probestack"))) {
             rustRuntimeSymbol = true;
         }
-        if (!rustMangled && (hasLegacyRustHash(sym.rawName) || hasRustV0Mangling(sym.rawName)))
+        if (!rustMangled && (hasLegacyRustHash(rawName) || hasRustV0Mangling(rawName)))
             rustMangled = true;
     }
 

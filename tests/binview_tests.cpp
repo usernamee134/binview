@@ -1975,6 +1975,59 @@ private slots:
         QCOMPARE(backend.rawSize(), static_cast<size_t>(200));
     }
 
+    void readsMachOSymbols_data() {
+        QTest::addColumn<bool>("is64");
+        QTest::addColumn<bool>("bigEndian");
+        QTest::newRow("64 LE") << true << false;
+        QTest::newRow("64 BE") << true << true;
+        QTest::newRow("32 LE") << false << false;
+        QTest::newRow("32 BE") << false << true;
+    }
+
+    void readsMachOSymbols() {
+        QFETCH(bool, is64);
+        QFETCH(bool, bigEndian);
+        const QByteArray m = synth::buildMachOWithSymbols(is64, bigEndian);
+        const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size());
+        QStringList seen;
+        for (const auto &s : p.symbols)
+            seen.append(QStringList{s.kind, s.binding, s.type, s.section, s.library, s.name,
+                                    QString::number(s.address, 16)}.join(' '));
+        QCOMPARE(seen, (QStringList{
+            "Export GLOBAL FUNC __text  _main 1420",
+            "Symbol LOCAL FUNC __text  _helper 1430",
+            "Import GLOBAL NOTYPE UND libSystem.B.dylib ___stack_chk_fail 0",
+            "Import WEAK NOTYPE UND libc++.1.dylib foo::bar() 0",
+            "Import GLOBAL NOTYPE UND  ___strcpy_chk 0",
+            "Export GLOBAL NOTYPE ABS  _version 77"}));
+        QCOMPARE(p.neededLibraries.size(), 2);
+        QCOMPARE(p.entryPoint, uint64_t(0x1420));
+        QMap<QString, QString> status;
+        for (const auto &mit : p.mitigations)
+            status.insert(mit.name, mit.status);
+        QCOMPARE(status.value("Stack Canary"), QString("Enabled"));
+        QCOMPARE(status.value("FORTIFY"), QString("Enabled"));
+    }
+
+    void boundsHostileMachOSymbolTables() {
+        auto parse = [](const QByteArray &m) {
+            return BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(m.constData()), m.size());
+        };
+        // The count runs past the end of the file: what is there is still read.
+        QVERIFY(parse(synth::buildMachOWithSymbols(true, false, 0xffffffff)).symbols.size() >= 6);
+
+        QByteArray outside = synth::buildMachOWithSymbols();
+        const int symtab = 32 + 152 + 3 * 56 + 184;
+        QCOMPARE(int(outside.at(symtab)), 2);
+        putU32(outside, symtab + 8, 0xfffffff0u); // symoff
+        const ParsedBinary p = parse(outside);
+        QVERIFY(p.valid);
+        QVERIFY(p.symbols.isEmpty());
+        for (const auto &mit : p.mitigations)
+            if (mit.name == "Stack Canary")
+                QCOMPARE(mit.status, QString("Unknown"));
+    }
+
     void readsDynamicSymbolsWithoutSectionHeaders() {
         auto parse = [](const synth::SectionlessOptions &opt) {
             const QByteArray elf = synth::buildSectionlessElf64(opt);

@@ -78,6 +78,9 @@ int main(int argc, char *argv[]) {
     bad += !writeSeed(dir, QStringLiteral("synth-elf64-xindex.so"),
                       synth::buildExtendedNumberingElf64(ext));
 
+    bad += !writeSeed(dir, QStringLiteral("synth-macho64-symbols"), synth::buildMachOWithSymbols());
+    bad += !writeSeed(dir, QStringLiteral("synth-macho32-be-symbols"), synth::buildMachOWithSymbols(false, true));
+
     // Section headers gone, symbols reachable only through the dynamic segment.
     synth::SectionlessOptions sectionless;
     bad += !writeSeed(dir, QStringLiteral("synth-elf64-nosections.so"),

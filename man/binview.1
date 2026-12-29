@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.4.0" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.5.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -164,8 +164,8 @@ means
 .PP
 Supported containers are ELF32, ELF64, PE32, PE32+ and Mach\-O, both 32\-bit
 and 64\-bit. For a universal Mach\-O the report lists every architecture and
-describes one slice, x86\-64 when there is one. The Mach\-O symbol table is not
-read. At most 4096 sections of an ELF file are shown. When an ELF file has no
+describes one slice, x86\-64 when there is one. Mach\-O
+symbols are listed without sizes, which the format does not record. At most 4096 sections of an ELF file are shown. When an ELF file has no
 section headers, its dynamic symbols are found through the dynamic segment.
 .PP
 The toolchain line is inferred from signatures. It says

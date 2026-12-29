@@ -298,6 +298,88 @@ inline QByteArray buildSyntheticMachO32() {
     return m;
 }
 
+// Executable with a symbol table, two libraries (the first listed twice) and an
+// LC_UNIXTHREAD entry point, in any word size and byte order.
+inline QByteArray buildMachOWithSymbols(bool is64 = true, bool bigEndian = false, uint32_t nsyms = 7) {
+    QByteArray m(0x500, '\0');
+    auto w32 = [&](int off, uint32_t v) { bigEndian ? putU32Be(m, off, v) : putU32(m, off, v); };
+    auto w64 = [&](int off, uint64_t v) { bigEndian ? putU64Be(m, off, v) : putU64(m, off, v); };
+    auto word = [&](int off, uint64_t v) { is64 ? w64(off, v) : w32(off, static_cast<uint32_t>(v)); };
+    const int w = is64 ? 8 : 4;
+
+    w32(0, is64 ? 0xfeedfacfu : 0xfeedfaceu);
+    w32(4, is64 ? 0x01000007u : 7u); // x86-64 or x86
+    w32(12, 2);                      // MH_EXECUTE
+    w32(16, 6);                      // ncmds
+    w32(24, 0x00200085u);            // MH_PIE | MH_TWOLEVEL | MH_DYLDLINK | MH_NOUNDEFS
+
+    int cmd = is64 ? 32 : 28;
+    const int segHead = is64 ? 72 : 56, sectSize = is64 ? 80 : 68;
+    w32(cmd, is64 ? 0x19 : 0x01);
+    w32(cmd + 4, static_cast<uint32_t>(segHead + sectSize));
+    std::memcpy(m.data() + cmd + 8, "__TEXT", 6);
+    word(cmd + 24, 0x1000);
+    word(cmd + 24 + w, 0x1000);
+    word(cmd + 24 + 3 * w, 0x500);
+    w32(cmd + 28 + 4 * w, 5); // initprot
+    w32(cmd + 32 + 4 * w, 1); // nsects
+    const int sect = cmd + segHead;
+    std::memcpy(m.data() + sect, "__text", 6);
+    std::memcpy(m.data() + sect + 16, "__TEXT", 6);
+    word(sect + 32, 0x1400);
+    word(sect + 32 + w, 0x100);
+    w32(sect + 32 + 2 * w, 0x400);
+    w32(sect + 48 + 2 * w, 0x80000400u); // instructions
+    cmd += segHead + sectSize;
+
+    for (const char *path : {"/usr/lib/libSystem.B.dylib", "/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib"}) {
+        w32(cmd, 0x0c);
+        w32(cmd + 4, 56);
+        w32(cmd + 8, 24);
+        std::memcpy(m.data() + cmd + 24, path, std::strlen(path));
+        cmd += 56;
+    }
+
+    const uint32_t threadWords = is64 ? 42 : 16;
+    w32(cmd, 0x05); // LC_UNIXTHREAD
+    w32(cmd + 4, 16 + threadWords * 4);
+    w32(cmd + 8, is64 ? 4 : 1);
+    w32(cmd + 12, threadWords);
+    word(cmd + 16 + (is64 ? 32 : 10) * 4, 0x1420);
+    cmd += 16 + static_cast<int>(threadWords) * 4;
+
+    const QByteArray names("\0_main\0_helper\0___stack_chk_fail\0__ZN3foo3barEv\0___strcpy_chk\0_version\0", 71);
+    w32(cmd, 0x02); // LC_SYMTAB
+    w32(cmd + 4, 24);
+    w32(cmd + 8, 0x300);
+    w32(cmd + 12, nsyms);
+    w32(cmd + 16, 0x380);
+    w32(cmd + 20, static_cast<uint32_t>(names.size()));
+    std::memcpy(m.data() + 0x380, names.constData(), static_cast<size_t>(names.size()));
+
+    struct Entry { uint32_t name; uint8_t type, sect; uint16_t desc; uint64_t value; };
+    const Entry entries[] = {
+        {1, 0x24, 1, 0, 0x1420},   // N_FUN stab, not a symbol
+        {1, 0x0f, 1, 0, 0x1420},   // _main, exported
+        {7, 0x0e, 1, 0, 0x1430},   // _helper, local
+        {15, 0x01, 0, 0x0100, 0},  // ___stack_chk_fail from library 1
+        {33, 0x01, 0, 0x0340, 0},  // foo::bar(), weak, from library 3
+        {48, 0x01, 0, 0xfe00, 0},  // ___strcpy_chk, dynamic lookup
+        {62, 0x03, 0, 0, 0x77},    // _version, absolute
+    };
+    int at = 0x300;
+    for (const Entry &e : entries) {
+        w32(at, e.name);
+        m[at + 4] = static_cast<char>(e.type);
+        m[at + 5] = static_cast<char>(e.sect);
+        m[at + (bigEndian ? 7 : 6)] = static_cast<char>(e.desc & 0xff);
+        m[at + (bigEndian ? 6 : 7)] = static_cast<char>(e.desc >> 8);
+        word(at + 8, e.value);
+        at += is64 ? 16 : 12;
+    }
+    return m;
+}
+
 // Fat (universal) container holding two thin 64-bit slices: the ARM64
 // executable first, then the x86-64 dylib. The order is deliberate -- the
 // parser prefers the x86-64 slice, so a report describing the ARM64 one means
