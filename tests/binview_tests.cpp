@@ -2115,6 +2115,20 @@ private slots:
         QCOMPARE(addr, uint64_t(0x400010));
         QVERIFY(!dis.resolveReferenced("nosuch", &addr));
 
+        // An indexed call through a table, call *0x4003c0(,reg,scale), is a
+        // reference to the table even though it is not a direct call.
+        const QByteArray indexed = QByteArray::fromHex("ff1425c0034000"); // call *0x4003c0
+        std::memcpy(elf.data() + 0x3a0, indexed.constData(), static_cast<size_t>(indexed.size()));
+        const ParsedBinary withTable = make().first;
+        const ReferenceList viaTable =
+            Disassembler(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), withTable)
+                .references(0x4003c0);
+        bool sawIndexed = false;
+        for (const auto &ref : viaTable.references)
+            if (ref.address == 0x4003a0 && ref.kind == CodeReference::Call)
+                sawIndexed = true;
+        QVERIFY(sawIndexed);
+
         // The architecture without a decoder reports instead of guessing.
         putU16(elf, 18, 8); // MIPS
         const ParsedBinary mips = make().first;

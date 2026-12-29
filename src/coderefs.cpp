@@ -85,24 +85,48 @@ void scanX86(const uint8_t *code, const CodeRegion &region, bool is64, bool fixe
             if (i + 6 > n)
                 continue;
             const uint8_t modrm = code[i + 1];
-            const uint64_t disp = signExtend(le32(code + i + 2), 32);
-            uint64_t va = 0;
-            if ((modrm & 0xc7) == 0x05)
-                va = is64 ? at + 6 + disp : disp;
-            else if (!is64 && gotBase != 0 && (modrm & 0xc0) == 0x80 && (modrm & 7) != 4)
-                va = gotBase + disp; // The GOT address is in a register
-            else
+            const uint8_t reg = (modrm >> 3) & 7, mod = modrm >> 6, rm = modrm & 7;
+            uint64_t va = 0, end = at + 6;
+            bool have = false;
+            if ((modrm & 0xc7) == 0x05) { // [rip + disp32], or [disp32] on x86
+                va = is64 ? at + 6 + signExtend(le32(code + i + 2), 32) : le32(code + i + 2);
+                have = true;
+            } else if (rm == 4 && i + 7 <= n) {
+                // A SIB byte: an indexed access, as a jump table or an array of
+                // function pointers reached by call/jmp *tbl(,reg,scale) uses.
+                const uint8_t sbase = code[i + 2] & 7;
+                if (mod == 0 && sbase == 5) { // [disp32 + index*scale]
+                    va = le32(code + i + 3) & mask;
+                    end = at + 7;
+                    have = true;
+                } else if (mod == 2 && sbase == 3 && !is64 && gotBase != 0) { // [ebx + index*scale + disp32]
+                    va = (gotBase + signExtend(le32(code + i + 3), 32)) & mask;
+                    end = at + 7;
+                    have = true;
+                }
+            } else if (!is64 && gotBase != 0 && mod == 2) { // [ebx + disp32], the GOT register
+                va = (gotBase + signExtend(le32(code + i + 2), 32)) & mask;
+                have = true;
+            }
+            if (!have)
                 continue;
-            const uint8_t reg = (modrm >> 3) & 7;
-            // The instruction starts at a REX prefix, if one is there.
-            const uint64_t start = (is64 && i > 0 && (code[i - 1] & 0xf8) == 0x48) ? at - 1 : at;
+            // A REX prefix is part of a 64-bit lea or mov, but call and jump
+            // through memory carry none, so a 0x48 before them is the tail of
+            // the previous instruction, not a prefix.
+            const uint64_t start = (op != 0xff && is64 && i > 0 && (code[i - 1] & 0xf8) == 0x48) ? at - 1 : at;
             if (op == 0x8d) {
-                if ((isCode(va) || isSlot(va)) && !found(Hit{start, at + 6, Ref::Address}))
+                if ((isCode(va) || isSlot(va)) && !found(Hit{start, end, Ref::Address}))
                     return;
-            } else if (isSlot(va) && (op == 0x8b || reg == 2 || reg == 4)) {
-                const auto kind = op == 0x8b ? Ref::Address : (reg == 2 ? Ref::Call : Ref::Jump);
-                if (!found(Hit{start, at + 6, kind}))
-                    return;
+            } else {
+                // call/jmp through a table of code addresses, or a load/call/jmp
+                // through an import slot.
+                const bool table = op == 0xff && (reg == 2 || reg == 4) && isCode(va);
+                const bool slot = isSlot(va) && (op == 0x8b || reg == 2 || reg == 4);
+                if (table || slot) {
+                    const auto kind = op == 0x8b ? Ref::Address : (reg == 2 ? Ref::Call : Ref::Jump);
+                    if (!found(Hit{start, end, kind}))
+                        return;
+                }
             }
             continue;
         }

@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.9.0" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.9.1" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -70,7 +70,8 @@ address to be sure. x86, x86\-64 and ARM64 only.
 .BI \-\-xrefs " name|address|string"
 List every place that calls, jumps to, loads, or stores a pointer to the given
 function, import, string, or address. An import is found through both its PLT
-stub and its GOT slot. An exact name is preferred over reading it as a number.
+stub and its GOT slot, and a jump table or array of function pointers through
+the indexed call or jump that reads it. An exact name is preferred over reading it as a number.
 x86, x86\-64 and ARM64 only.
 .TP
 .B \-\-gadgets
