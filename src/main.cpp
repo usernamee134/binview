@@ -24,6 +24,7 @@
 #include "backend.h"
 #include "binarydiff.h"
 #include "disassembler.h"
+#include "textfilter.h"
 #include "offlinenetwork.h"
 #include "portalfilepicker.h"
 #include "ropgadgets.h"
@@ -81,7 +82,7 @@ void printUsage(QTextStream &out) {
         << "  --xrefs <name|address|string>   Show what calls or uses it (x86, ARM64)\n"
         << "  --gadgets                       List ROP gadgets (x86, ARM64; paged)\n"
         << "  --diff <file>                   Show what changed from <file>, the older version\n"
-        << "  -f, --filter <text>             Filter symbols, strings or gadgets by substring\n"
+        << "  -f, --filter <regex>            Filter symbols, strings or gadgets (regex, case-insensitive)\n"
         << "                                  (case-insensitive)\n"
         << "  --hex <offset|va> [len]         Dump hex + ASCII slice (len is decimal or 0x...,\n"
         << "                                  default 256 bytes)\n"
@@ -230,22 +231,15 @@ QString hexAddress(uint64_t value) {
     return QString("0x%1").arg(value, 0, 16);
 }
 
-bool symbolMatches(const BinarySymbol &sym, const QString &filter) {
-    return filter.isEmpty()
-        || sym.name.contains(filter, Qt::CaseInsensitive)
-        || sym.rawName.contains(filter, Qt::CaseInsensitive)
-        || sym.library.contains(filter, Qt::CaseInsensitive)
-        || sym.risk.contains(filter, Qt::CaseInsensitive)
-        || sym.section.contains(filter, Qt::CaseInsensitive);
+bool symbolMatches(const BinarySymbol &sym, const TextFilter &filter) {
+    return filter.matchesAny({sym.name, sym.rawName, sym.library, sym.risk, sym.section});
 }
 
-bool stringMatches(const ExtractedString &s, const QString &filter) {
-    return filter.isEmpty()
-        || s.value.contains(filter, Qt::CaseInsensitive)
-        || s.section.contains(filter, Qt::CaseInsensitive);
+bool stringMatches(const ExtractedString &s, const TextFilter &filter) {
+    return filter.matchesAny({s.value, s.section});
 }
 
-QJsonArray symbolsToJson(const ParsedBinary &p, const QString &filter) {
+QJsonArray symbolsToJson(const ParsedBinary &p, const TextFilter &filter) {
     QJsonArray arr;
     for (const auto &sym : p.symbols) {
         if (!symbolMatches(sym, filter))
@@ -266,7 +260,7 @@ QJsonArray symbolsToJson(const ParsedBinary &p, const QString &filter) {
     return arr;
 }
 
-QJsonArray stringsToJson(const ParsedBinary &p, const QString &filter) {
+QJsonArray stringsToJson(const ParsedBinary &p, const TextFilter &filter) {
     QJsonArray arr;
     for (const auto &s : p.strings) {
         if (!stringMatches(s, filter))
@@ -281,10 +275,10 @@ QJsonArray stringsToJson(const ParsedBinary &p, const QString &filter) {
     return arr;
 }
 
-void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
+void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const TextFilter &filter) {
     out << "\n" << c.yellow() << "Symbols / Imports / Exports" << c.reset();
     if (!filter.isEmpty())
-        out << c.dim() << " [filter: " << terminalSafe(filter) << "]" << c.reset();
+        out << c.dim() << " [filter: " << terminalSafe(filter.pattern()) << "]" << c.reset();
     out << "\n";
     int matched = 0;
     for (const auto &sym : p.symbols) {
@@ -310,10 +304,10 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
     out << c.dim() << "(" << matched << " / " << p.symbols.size() << " symbols shown)" << c.reset() << "\n";
 }
 
-void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
+void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const TextFilter &filter) {
     out << "\n" << c.yellow() << "Strings" << c.reset();
     if (!filter.isEmpty())
-        out << c.dim() << " [filter: " << terminalSafe(filter) << "]" << c.reset();
+        out << c.dim() << " [filter: " << terminalSafe(filter.pattern()) << "]" << c.reset();
     out << "\n";
     int matched = 0;
     for (const auto &s : p.strings) {
@@ -423,11 +417,11 @@ QJsonObject referencesToJson(const ReferenceList &list) {
             {"references", rows}};
 }
 
-void printGadgets(QTextStream &out, const RopResult &result, const Ansi &c, const QString &filter) {
+void printGadgets(QTextStream &out, const RopResult &result, const Ansi &c, const TextFilter &filter) {
     out << c.yellow() << "ROP Gadgets" << c.reset() << "\n";
     int matched = 0;
     for (const auto &g : result.gadgets) {
-        if (!g.text.contains(filter, Qt::CaseInsensitive))
+        if (!filter.matches(g.text))
             continue;
         out << c.cyan() << hexAddress(g.address).leftJustified(20) << c.reset() << g.text << "\n";
         ++matched;
@@ -436,10 +430,10 @@ void printGadgets(QTextStream &out, const RopResult &result, const Ansi &c, cons
         << (result.truncated ? "; the search hit its limit" : "") << ")" << c.reset() << "\n";
 }
 
-QJsonArray gadgetsToJson(const RopResult &result, const QString &filter) {
+QJsonArray gadgetsToJson(const RopResult &result, const TextFilter &filter) {
     QJsonArray arr;
     for (const auto &g : result.gadgets)
-        if (g.text.contains(filter, Qt::CaseInsensitive))
+        if (filter.matches(g.text))
             arr.append(QJsonObject{{"addressHex", hexAddress(g.address)}, {"text", g.text}, {"bytes", hexBytes(g.bytes)}});
     return arr;
 }
@@ -528,7 +522,7 @@ bool printHexDump(QTextStream &out, const Backend &backend, const QString &addrE
 }
 
 void printFullReport(QTextStream &out, const ParsedBinary &p, const Ansi &c,
-                     bool showAllSymbols, bool showAllStrings, const QString &filter) {
+                     bool showAllSymbols, bool showAllStrings, const TextFilter &filter) {
     // A failed parse leaves format/architecture/fileType empty, which used to
     // print as "broken.elf —   ()". Skip the parts that are not known and say
     // outright what went wrong instead.
@@ -625,7 +619,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.8.0");
+    app.setApplicationVersion("0.8.1");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -891,21 +885,22 @@ int runCli(int argc, char *argv[]) {
                           || (hexFlag && hexLen > 512);
     const bool usePager = isTty && !noPager && (forcePager || largeOutput);
 
+    const TextFilter filter(filterText);
     QString buffer;
     QTextStream bufOut(&buffer);
 
     if (jsonFlag) {
         QJsonObject root = backend.toJsonObject();
         if (allFlag || explicitSymbols || mode == "symbols")
-            root.insert("symbols", symbolsToJson(backend.parsed(), filterText));
+            root.insert("symbols", symbolsToJson(backend.parsed(), filter));
         if (allFlag || explicitStrings || mode == "strings")
-            root.insert("strings", stringsToJson(backend.parsed(), filterText));
+            root.insert("strings", stringsToJson(backend.parsed(), filter));
         if (!disasmExpr.isEmpty())
             root.insert("disassembly", disassemblyToJson(disassembly));
         if (!xrefsExpr.isEmpty())
             root.insert("xrefs", referencesToJson(references));
         if (gadgetsFlag)
-            root.insert("gadgets", gadgetsToJson(gadgets, filterText));
+            root.insert("gadgets", gadgetsToJson(gadgets, filter));
         if (!diffPath.isEmpty())
             root.insert("diff", diffToJson(diff, diffPath, target));
         bufOut << terminalSafeJson(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented)));
@@ -923,7 +918,7 @@ int runCli(int argc, char *argv[]) {
         if (!xrefsExpr.isEmpty())
             printReferences(bufOut, references, color);
         if (gadgetsFlag)
-            printGadgets(bufOut, gadgets, color, filterText);
+            printGadgets(bufOut, gadgets, color, filter);
     } else {
         const ParsedBinary p = terminalSafe(backend.parsed());
         const bool wantSections = (mode == "sections") || explicitSections;
@@ -933,11 +928,11 @@ int runCli(int argc, char *argv[]) {
             if (wantSections)
                 printSectionsTable(bufOut, p, color);
             if (wantSymbols)
-                printSymbolsTable(bufOut, p, color, filterText);
+                printSymbolsTable(bufOut, p, color, filter);
             if (wantStrings)
-                printStringsTable(bufOut, p, color, filterText);
+                printStringsTable(bufOut, p, color, filter);
         } else {
-            printFullReport(bufOut, p, color, allFlag, allFlag, filterText);
+            printFullReport(bufOut, p, color, allFlag, allFlag, filter);
         }
     }
     bufOut.flush();
@@ -984,7 +979,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.8.0");
+    app.setApplicationVersion("0.8.1");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));

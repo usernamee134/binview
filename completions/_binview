@@ -16,7 +16,7 @@ _binview() {
         '--xrefs[show what calls or uses a function, import, string or address]:name or address:' \
         '--gadgets[list ROP gadgets]' \
         '--diff[show what changed since an older version]:older file:_files' \
-        {-f,--filter}'[restrict symbols, strings or gadgets to a substring]:text:' \
+        {-f,--filter}'[restrict symbols, strings or gadgets by a regular expression]:regex:' \
         '--hex[dump a hex slice at an offset or virtual address]:offset (hex):' \
         '--min[minimum string length, 3 to 32]:length:(3 4 6 8 10 12 16 20 24 32)' \
         '(-p --pager)'{-P,--no-pager,--stdout}'[write straight to the terminal]' \

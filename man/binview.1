@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.8.0" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.8.1" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -82,10 +82,15 @@ Show what changed since
 the older version: mitigations, libraries, sections and symbols. Moved
 addresses alone are not reported.
 .TP
-.BR \-f ", " \-\-filter " " \fItext\fR
-Restrict symbols, strings or gadgets to those containing
-.IR text ,
-case\-insensitively.
+.BR \-f ", " \-\-filter " " \fIregex\fR
+Restrict symbols, strings or gadgets to those matching
+.IR regex ,
+a case\-insensitive regular expression. A plain word matches as a substring,
+and metacharacters such as
+.B |
+work, so
+.B gets|system
+finds either. An invalid pattern falls back to a literal substring.
 .TP
 .BI \-\-hex " offset|va " [ len ]
 Dump

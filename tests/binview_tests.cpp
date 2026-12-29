@@ -19,6 +19,7 @@
 #include "backend.h"
 #include "binarydiff.h"
 #include "disassembler.h"
+#include "textfilter.h"
 #include "riskyimports.h"
 #include "ropgadgets.h"
 #include "binaryparser.h"
@@ -2047,6 +2048,34 @@ private slots:
         const ParsedBinary mips = parse();
         QVERIFY(!Disassembler(reinterpret_cast<const uint8_t *>(elf.constData()), elf.size(), mips)
                      .disassemble(0x4003a0).error.isEmpty());
+    }
+
+    void filterTakesARegularExpression() {
+        QVERIFY(TextFilter().isEmpty());
+        QVERIFY(TextFilter("  ").isEmpty());
+        QVERIFY(TextFilter("").matches("anything"));
+
+        const TextFilter alt("gets|system");
+        QVERIFY(alt.matches("system"));
+        QVERIFY(alt.matches("fgets"));
+        QVERIFY(!alt.matches("printf"));
+
+        // Case-insensitive, and an unanchored partial match.
+        QVERIFY(TextFilter("STR").matches("strcpy"));
+        QVERIFY(TextFilter("str(cpy|cmp)").matches("strcmp"));
+        QVERIFY(!TextFilter("str(cpy|cmp)").matches("strlen"));
+        QVERIFY(TextFilter("^str").matches("strlen"));
+        QVERIFY(!TextFilter("^str").matches("__strlen"));
+
+        // An invalid pattern is matched literally instead of vanishing.
+        const TextFilter broken("a(b");
+        QVERIFY(broken.matches("xa(by"));
+        QVERIFY(!broken.matches("ab"));
+
+        QVERIFY(TextFilter("x").matchesAny({"", "box"}));
+        QVERIFY(!TextFilter("x").matchesAny({"a", "b"}));
+        QVERIFY(TextFilter("").matchesAny({"a"}));
+        QCOMPARE(TextFilter("Foo|Bar").pattern(), QString("Foo|Bar"));
     }
 
     void listsWhatRefersToAnAddress() {

@@ -1,5 +1,7 @@
 #include "backend.h"
 
+#include "textfilter.h"
+
 #include <QClipboard>
 #include <QDir>
 #include <QFileInfo>
@@ -699,17 +701,12 @@ void Backend::setSymbolKindFilter(const QString &kind) {
 
 void Backend::rebuildFilteredSymbols() {
     m_filteredSymbols.clear();
-    const QString needle = m_symbolFilter.trimmed();
+    const TextFilter needle(m_symbolFilter);
     for (const auto &sym : m_parsed.symbols) {
         if (m_symbolKindFilter != "All" && sym.kind != m_symbolKindFilter)
             continue;
-        if (!needle.isEmpty()
-            && !sym.name.contains(needle, Qt::CaseInsensitive)
-            && !sym.rawName.contains(needle, Qt::CaseInsensitive)
-            && !sym.library.contains(needle, Qt::CaseInsensitive)
-            && !sym.section.contains(needle, Qt::CaseInsensitive)) {
+        if (!needle.matchesAny({sym.name, sym.rawName, sym.library, sym.section}))
             continue;
-        }
         QVariantMap map;
         map.insert("name", sym.name);
         map.insert("rawName", sym.rawName);
@@ -761,15 +758,12 @@ void Backend::setMinStringLength(int len) {
 
 void Backend::rebuildFilteredStrings() {
     m_filteredStrings.clear();
-    const QString needle = m_stringFilter.trimmed();
+    const TextFilter needle(m_stringFilter);
     for (const auto &s : m_parsed.strings) {
         if (m_stringEncodingFilter != "All" && s.encoding != m_stringEncodingFilter)
             continue;
-        if (!needle.isEmpty()
-            && !s.value.contains(needle, Qt::CaseInsensitive)
-            && !s.section.contains(needle, Qt::CaseInsensitive)) {
+        if (!needle.matchesAny({s.value, s.section}))
             continue;
-        }
         QVariantMap map;
         map.insert("fileOffset", static_cast<qulonglong>(s.fileOffset));
         map.insert("offsetHex", formatHex64(s.fileOffset));
