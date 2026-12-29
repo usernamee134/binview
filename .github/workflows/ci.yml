@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Arch is what the package targets, so x86_64 is built against its rolling Qt.
+  x86_64:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git qt6-base qt6-declarative qt6-wayland
+      - uses: actions/checkout@v7
+      - name: Build
+        run: ./bin/build
+      - name: Test
+        run: ./bin/test
+      - name: Inspect itself
+        run: ./build/binview build/binview
+
+  # Arch has no official arm64 image. Debian's older Qt also shows when the code
+  # starts to need a newer one.
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 20
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            g++ make git ca-certificates pkg-config libiberty-dev \
+            qmake6 qt6-base-dev qt6-declarative-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml-workerscript
+      - uses: actions/checkout@v7
+      - name: Build
+        run: ./bin/build
+      - name: Test
+        run: ./bin/test
+      - name: Inspect itself
+        run: ./build/binview build/binview
+
+  fuzz:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git clang qt6-base
+      - uses: actions/checkout@v7
+      - name: Fuzz for a minute
+        run: ./bin/fuzz 60
+      - name: Keep the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crashes
+          path: fuzz/crashes/
+          if-no-files-found: ignore
