@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git qt6-base qt6-declarative qt6-wayland
+        run: pacman -Syu --noconfirm --needed base-devel git capstone qt6-base qt6-declarative qt6-wayland
       - uses: actions/checkout@v7
       - name: Build
         run: ./bin/build
@@ -40,7 +40,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            g++ make git ca-certificates pkg-config libiberty-dev \
+            g++ make git ca-certificates pkg-config libiberty-dev libcapstone-dev \
             qmake6 qt6-base-dev qt6-declarative-dev \
             qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
             qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml-workerscript
@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git clang qt6-base
+        run: pacman -Syu --noconfirm --needed base-devel git clang capstone qt6-base
       - uses: actions/checkout@v7
       - name: Fuzz for a minute
         run: ./bin/fuzz 60

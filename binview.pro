@@ -15,6 +15,7 @@ HEADERS += \
     src/binaryparser.h \
     src/backend.h \
     src/filepicker.h \
+    src/machinecode.h \
     src/offlinenetwork.h \
     src/ordinalnames.h \
     src/portalfilepicker.h \
@@ -32,5 +33,7 @@ SOURCES += \
 
 # The size-limited demangler. binutils, which gcc needs anyway, provides it.
 LIBS += -liberty
+
+LIBS += -lcapstone
 
 RESOURCES += src/resources.qrc
