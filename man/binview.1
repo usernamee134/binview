@@ -1,4 +1,4 @@
-.TH BINVIEW 1 "2026-12-29" "binview 0.3.2" "User Commands"
+.TH BINVIEW 1 "2026-12-29" "binview 0.4.0" "User Commands"
 .SH NAME
 binview \- inspect ELF, PE and Mach\-O binaries in one pass
 .SH SYNOPSIS
@@ -36,7 +36,12 @@ prints usage.
 .SH OPTIONS
 .TP
 .B \-\-json
-Print the full structured report as JSON. Paged in a terminal.
+Print the report as JSON. Symbols and strings are only counted unless
+.BR \-\-symbols ,
+.B \-\-strings
+or
+.B \-\-all
+is given too. Paged in a terminal.
 .TP
 .B \-\-sections
 Print only the section and segment tables.
@@ -58,7 +63,9 @@ case\-insensitively.
 .BI \-\-hex " offset|va " [ len ]
 Dump
 .I len
-bytes (256 by default) as hex and ASCII. The argument is taken as a virtual
+bytes (256 by default) as hex and ASCII. Unlike the address,
+.I len
+is decimal unless it starts with 0x. The address is taken as a virtual
 address when it resolves to one through the section table, and as a file
 offset otherwise.
 .TP
@@ -97,10 +104,10 @@ standard error and as a
 line in the report.
 .TP
 .B 1
-The file could not be read at all.
+The file could not be read at all, or the output could not be written.
 .TP
 .B 2
-The command line was wrong: an unknown option, or a missing or out\-of\-range
+The command line was wrong: an unknown option, more than one file, or a missing or out\-of\-range
 option value.
 .SH ENVIRONMENT
 .TP
@@ -111,7 +118,9 @@ Pager to use, taking precedence over
 .B PAGER
 Pager to use. The default is
 .BR "less \-R" .
-Set to the empty string to disable paging.
+Set to the empty string to disable paging. When
+.B LESS
+is not set, the pager is run with LESS=R so that colours show.
 .TP
 .B NO_COLOR
 When set, disables ANSI colour.
@@ -136,7 +145,7 @@ Sixty\-four bytes at a virtual address, straight to the terminal:
 .PP
 .RS
 .EX
-binview \-\-hex 1000 40 \-P ./target
+binview \-\-hex 1000 0x40 \-P ./target
 .EE
 .RE
 .PP
@@ -168,7 +177,10 @@ four mebibytes rather than from every byte, so that a crafted section table
 cannot turn the report into an arbitrarily long scan. Values for such sections
 may differ slightly from a full pass.
 .PP
-The whole file is memory mapped, and the report is built on one thread, so a
+Files up to 512 MiB are read into memory and larger ones are mapped; a mapped
+file that is truncated while it is read ends the program.
+.PP
+The whole file is examined, and the report is built on one thread, so a
 file of a few hundred megabytes takes a few seconds and is held in memory in
 full.
 .SH SEE ALSO

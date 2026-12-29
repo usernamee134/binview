@@ -7,7 +7,7 @@ _binview() {
     _arguments -s -S \
         '(- *)'{-h,--help}'[show usage and exit]' \
         '(- *)'{-V,--version}'[print the version and exit]' \
-        '--json[print the full structured report as JSON]' \
+        '--json[print the report as JSON]' \
         '--sections[print only the section and segment tables]' \
         '--symbols[print the full demangled symbol tables]' \
         '--strings[print extracted ASCII and UTF-16LE strings]' \

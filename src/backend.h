@@ -63,7 +63,7 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList filteredSymbols READ filteredSymbols NOTIFY symbolsFilterChanged)
     Q_PROPERTY(int totalSymbolCount READ totalSymbolCount NOTIFY binaryChanged)
     Q_PROPERTY(QVariantList filteredStrings READ filteredStrings NOTIFY stringsFilterChanged)
-    Q_PROPERTY(int totalStringCount READ totalStringCount NOTIFY binaryChanged)
+    Q_PROPERTY(int totalStringCount READ totalStringCount NOTIFY stringsFilterChanged)
     Q_PROPERTY(HexModel *hexModel READ hexModel CONSTANT)
     Q_PROPERTY(int activeTab READ activeTab WRITE setActiveTab NOTIFY activeTabChanged)
     Q_PROPERTY(int hexJumpRow READ hexJumpRow NOTIFY hexJumpRequested)

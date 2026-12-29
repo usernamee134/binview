@@ -1,4 +1,5 @@
 #include "binaryparser.h"
+#include "ordinalnames.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -267,6 +268,7 @@ QString elfSymBinding(uint8_t info) {
     case 0: return "LOCAL";
     case 1: return "GLOBAL";
     case 2: return "WEAK";
+    case 10: return "UNIQUE"; // STB_GNU_UNIQUE
     default: return "OTHER";
     }
 }
@@ -978,7 +980,7 @@ void parseElf(const uint8_t *data, size_t size, ParsedBinary &out) {
                 sym.kind = "Import";
                 sym.section = "UND";
             } else {
-                sym.kind = (isDyn && (sym.binding == "GLOBAL" || sym.binding == "WEAK")) ? "Export" : "Symbol";
+                sym.kind = (isDyn && (sym.binding == "GLOBAL" || sym.binding == "WEAK" || sym.binding == "UNIQUE")) ? "Export" : "Symbol";
                 if (!secIndexKnown) {
                     // The file set the escape marker and then left out the
                     // SHT_SYMTAB_SHNDX table that holds the real index, so the
@@ -1311,7 +1313,8 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     out.neededLibraries.append(dllName);
                 }
 
-                QString dllBase = dllName.toLower();
+                const QString dllLower = dllName.toLower();
+                QString dllBase = dllLower;
                 for (const char *ext : {".dll", ".ocx", ".sys"}) {
                     if (dllBase.endsWith(QLatin1String(ext))) {
                         dllBase.chop(4);
@@ -1349,8 +1352,15 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
                     const bool byOrdinal = is64 ? ((val & (1ULL << 63)) != 0) : ((val & (1ULL << 31)) != 0);
                     if (byOrdinal) {
                         sym.type = "ORDINAL";
-                        sym.rawName = QString("ord%1").arg(val & 0xffff);
-                        sym.name = QString("Ordinal #%1").arg(val & 0xffff);
+                        const uint16_t ordinal = static_cast<uint16_t>(val & 0xffff);
+                        const QLatin1String known = knownOrdinalName(dllLower, ordinal);
+                        if (known.isEmpty()) {
+                            sym.rawName = QString("ord%1").arg(ordinal);
+                            sym.name = QString("Ordinal #%1").arg(ordinal);
+                        } else {
+                            sym.rawName = known;
+                            sym.name = QString("%1 (#%2)").arg(known).arg(ordinal);
+                        }
                     } else {
                         uint64_t hintNameOff = 0;
                         if (peRvaToOffset(val & 0x7fffffffULL, out.sections, imageBase, &hintNameOff))
@@ -1392,42 +1402,79 @@ void parsePe(const uint8_t *data, size_t size, ParsedBinary &out) {
     if (readDataDir(0, &expRva, &expSize)) {
         uint64_t expOff = 0;
         if (peRvaToOffset(expRva, out.sections, imageBase, &expOff)) {
-            uint32_t numFuncs = 0, numNames = 0, funcsRva = 0, namesRva = 0, ordsRva = 0;
-            if (r.u32(expOff + 20, &numFuncs) && r.u32(expOff + 24, &numNames)
-                && r.u32(expOff + 28, &funcsRva) && r.u32(expOff + 32, &namesRva) && r.u32(expOff + 36, &ordsRva)) {
-                uint64_t funcsOff = 0, namesOff = 0, ordsOff = 0;
-                if (peRvaToOffset(funcsRva, out.sections, imageBase, &funcsOff)
-                    && peRvaToOffset(namesRva, out.sections, imageBase, &namesOff)
+            uint32_t ordinalBase = 0, numFuncs = 0, numNames = 0, funcsRva = 0, namesRva = 0, ordsRva = 0;
+            uint64_t funcsOff = 0;
+            if (r.u32(expOff + 16, &ordinalBase) && r.u32(expOff + 20, &numFuncs) && r.u32(expOff + 24, &numNames)
+                && r.u32(expOff + 28, &funcsRva) && r.u32(expOff + 32, &namesRva) && r.u32(expOff + 36, &ordsRva)
+                && peRvaToOffset(funcsRva, out.sections, imageBase, &funcsOff)) {
+                // Name ordinals are 16 bits wide, so a larger table is only a claim.
+                constexpr uint32_t kMaxExports = 65536;
+                bool exportsTruncated = false;
+                QSet<uint32_t> named;
+
+                // Returns false once a budget is spent.
+                auto addExport = [&](uint32_t index, const QString &rawName) -> bool {
+                    uint32_t fnRva = 0;
+                    if (index < numFuncs)
+                        r.u32(funcsOff + static_cast<uint64_t>(index) * 4, &fnRva);
+                    if (rawName.isEmpty() && fnRva == 0)
+                        return true; // a gap in the ordinal range
+                    const bool isForwarder = fnRva >= expRva && fnRva < static_cast<uint64_t>(expRva) + expSize;
+                    BinarySymbol sym;
+                    sym.kind = "Export";
+                    sym.type = isForwarder ? "FORWARD" : (rawName.isEmpty() ? "ORDINAL" : "FUNC");
+                    if (rawName.isEmpty()) {
+                        const uint64_t ordinal = static_cast<uint64_t>(ordinalBase) + index;
+                        sym.rawName = QString("ord%1").arg(ordinal);
+                        sym.name = QString("Ordinal #%1").arg(ordinal);
+                    } else {
+                        sym.rawName = rawName;
+                        sym.name = demangleWithin(rawName, &demangledByteBudget);
+                    }
+                    sym.address = (fnRva != 0 && !isForwarder) ? (imageBase + fnRva) : 0;
+                    const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
+                                            + static_cast<uint64_t>(sym.name.size());
+                    if (symbolBudget == 0 || nameCost > nameByteBudget) {
+                        exportsTruncated = true;
+                        return false;
+                    }
+                    --symbolBudget;
+                    nameByteBudget -= nameCost;
+                    out.symbols.append(sym);
+                    return true;
+                };
+
+                uint64_t namesOff = 0, ordsOff = 0;
+                if (peRvaToOffset(namesRva, out.sections, imageBase, &namesOff)
                     && peRvaToOffset(ordsRva, out.sections, imageBase, &ordsOff)) {
-                    const uint32_t limit = std::min<uint32_t>(numNames, 4096);
+                    const uint32_t limit = std::min(numNames, kMaxExports);
                     for (uint32_t i = 0; i < limit; ++i) {
                         uint32_t nRva = 0;
-                        uint16_t ord = 0;
-                        if (!r.u32(namesOff + i * 4, &nRva) || !r.u16(ordsOff + i * 2, &ord))
+                        uint16_t index = 0;
+                        if (!r.u32(namesOff + static_cast<uint64_t>(i) * 4, &nRva)
+                            || !r.u16(ordsOff + static_cast<uint64_t>(i) * 2, &index))
                             break;
                         uint64_t nOff = 0;
                         if (!peRvaToOffset(nRva, out.sections, imageBase, &nOff))
                             continue;
-                        uint32_t fnRva = 0;
-                        if (ord < numFuncs)
-                            r.u32(funcsOff + static_cast<uint64_t>(ord) * 4, &fnRva);
-                        const bool isForwarder = fnRva >= expRva && fnRva < static_cast<uint64_t>(expRva) + expSize;
-                        BinarySymbol sym;
-                        sym.kind = "Export";
-                        sym.type = isForwarder ? "FORWARD" : "FUNC";
-                        sym.rawName = r.cstring(nOff, 256);
-                        sym.name = demangleWithin(sym.rawName, &demangledByteBudget);
-                        sym.address = (fnRva != 0 && !isForwarder) ? (imageBase + fnRva) : 0;
-                        if (!sym.rawName.isEmpty()) {
-                            const uint64_t nameCost = static_cast<uint64_t>(sym.rawName.size())
-                                                    + static_cast<uint64_t>(sym.name.size());
-                            if (symbolBudget == 0 || nameCost > nameByteBudget)
-                                break;
-                            --symbolBudget;
-                            nameByteBudget -= nameCost;
-                            out.symbols.append(sym);
-                        }
+                        const QString rawName = r.cstring(nOff, 256);
+                        if (rawName.isEmpty())
+                            continue;
+                        named.insert(index);
+                        if (!addExport(index, rawName))
+                            break;
                     }
+                }
+                const uint32_t limit = std::min(numFuncs, kMaxExports);
+                for (uint32_t i = 0; i < limit && !exportsTruncated; ++i) {
+                    if (!r.inRange(funcsOff + static_cast<uint64_t>(i) * 4, 4))
+                        break;
+                    if (!named.contains(i) && !addExport(i, QString()))
+                        break;
+                }
+                if (exportsTruncated || numNames > kMaxExports || numFuncs > kMaxExports) {
+                    out.findings.append({"info", QStringLiteral("Export list truncated"),
+                                         QStringLiteral("The file declares more exports than are read; the list is partial.")});
                 }
             }
         }

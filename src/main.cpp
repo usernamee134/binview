@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -14,6 +15,8 @@
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
+#include <cstring>
 #include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -65,13 +68,15 @@ void printUsage(QTextStream &out) {
         << "  binview --gui [file]            Launch the graphical interface (default from desktop)\n"
         << "  binview open [file]             Alias for --gui\n\n"
         << "Terminal options:\n"
-        << "  --json                          Output full structured report as JSON (paged in TTY)\n"
+        << "  --json                          Output the report as JSON; add --symbols, --strings\n"
+        << "                                  or --all to include those lists (paged in TTY)\n"
         << "  --sections                      Print only sections & segments (paged in TTY)\n"
         << "  --symbols                       Print full demangled imports / exports / symbols (paged)\n"
         << "  --strings                       Print extracted ASCII & UTF-16LE strings (paged)\n"
         << "  --all                           Include full report + symbols + strings (paged)\n"
         << "  -f, --filter <text>             Filter symbols or strings by substring (case-insensitive)\n"
-        << "  --hex <offset|va> [len]         Dump hex + ASCII slice (default 256 bytes)\n"
+        << "  --hex <offset|va> [len]         Dump hex + ASCII slice (len is decimal or 0x...,\n"
+        << "                                  default 256 bytes)\n"
         << "  --min <N>                       Minimum string length (default: 4)\n"
         << "  -P, --no-pager, --stdout        Print large output directly to terminal instead of pager\n"
         << "  -p, --pager                     Force pager even for default summary output\n"
@@ -83,7 +88,7 @@ void printUsage(QTextStream &out) {
         << "  Addresses and offsets are read as hex by default; 100 means 0x100.\n"
         << "  $PAGER overrides the default pager (less -R). PAGER= disables paging.\n"
         << "  $NO_COLOR disables ANSI colors.\n"
-        << "  Exit codes: 0 ok, 1 file could not be read, 2 bad command line.\n";
+        << "  Exit codes: 0 ok, 1 file could not be read or output not written, 2 bad command line.\n";
 }
 
 // Returns true when the pager took the output (including when the user quit it
@@ -100,6 +105,11 @@ bool writeThroughPager(const QByteArray &data) {
     const QStringList parts = spec.split(' ', Qt::SkipEmptyParts);
     if (parts.isEmpty())
         return false;
+
+    // The report is coloured, and a bare PAGER=less prints escapes literally.
+    // Like git, speak up only when the user has no LESS of their own.
+    if (!qEnvironmentVariableIsSet("LESS"))
+        qputenv("LESS", "R");
 
     // Build argv before forking: nothing is allocated between fork and exec.
     std::vector<QByteArray> argvBytes;
@@ -208,6 +218,45 @@ void printSectionsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c) 
     }
 }
 
+bool symbolMatches(const BinarySymbol &sym, const QString &filter) {
+    return filter.isEmpty()
+        || sym.name.contains(filter, Qt::CaseInsensitive)
+        || sym.rawName.contains(filter, Qt::CaseInsensitive)
+        || sym.library.contains(filter, Qt::CaseInsensitive)
+        || sym.section.contains(filter, Qt::CaseInsensitive);
+}
+
+bool stringMatches(const ExtractedString &s, const QString &filter) {
+    return filter.isEmpty()
+        || s.value.contains(filter, Qt::CaseInsensitive)
+        || s.section.contains(filter, Qt::CaseInsensitive);
+}
+
+QJsonArray symbolsToJson(const ParsedBinary &p, const QString &filter) {
+    QJsonArray arr;
+    for (const auto &sym : p.symbols) {
+        if (!symbolMatches(sym, filter))
+            continue;
+        arr.append(QJsonObject{{"name", sym.name}, {"rawName", sym.rawName}, {"library", sym.library},
+                               {"kind", sym.kind}, {"type", sym.type}, {"binding", sym.binding},
+                               {"section", sym.section},
+                               {"addressHex", QString("0x%1").arg(sym.address, 0, 16)},
+                               {"size", static_cast<qint64>(sym.size)}});
+    }
+    return arr;
+}
+
+QJsonArray stringsToJson(const ParsedBinary &p, const QString &filter) {
+    QJsonArray arr;
+    for (const auto &s : p.strings) {
+        if (!stringMatches(s, filter))
+            continue;
+        arr.append(QJsonObject{{"value", s.value}, {"encoding", s.encoding}, {"section", s.section},
+                               {"offsetHex", QString("0x%1").arg(s.fileOffset, 0, 16)}});
+    }
+    return arr;
+}
+
 void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, const QString &filter) {
     out << "\n" << c.yellow() << "Symbols / Imports / Exports" << c.reset();
     if (!filter.isEmpty())
@@ -215,13 +264,8 @@ void printSymbolsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
     out << "\n";
     int matched = 0;
     for (const auto &sym : p.symbols) {
-        if (!filter.isEmpty()
-            && !sym.name.contains(filter, Qt::CaseInsensitive)
-            && !sym.rawName.contains(filter, Qt::CaseInsensitive)
-            && !sym.library.contains(filter, Qt::CaseInsensitive)
-            && !sym.section.contains(filter, Qt::CaseInsensitive)) {
+        if (!symbolMatches(sym, filter))
             continue;
-        }
         const char *kindColor = sym.kind == "Import" ? c.cyan()
                               : (sym.kind == "Export" ? c.green() : c.dim());
         const QString source = !sym.library.isEmpty() ? sym.library : sym.section;
@@ -242,11 +286,8 @@ void printStringsTable(QTextStream &out, const ParsedBinary &p, const Ansi &c, c
     out << "\n";
     int matched = 0;
     for (const auto &s : p.strings) {
-        if (!filter.isEmpty()
-            && !s.value.contains(filter, Qt::CaseInsensitive)
-            && !s.section.contains(filter, Qt::CaseInsensitive)) {
+        if (!stringMatches(s, filter))
             continue;
-        }
         out << c.cyan() << QString("0x%1").arg(s.fileOffset, 8, 16, QChar('0')) << c.reset() << " "
             << c.dim() << QString("[%1]").arg(s.encoding).leftJustified(11)
             << (s.section.isEmpty() ? QString("—") : s.section).left(14).leftJustified(15) << c.reset()
@@ -429,7 +470,7 @@ int runCli(int argc, char *argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.3.2");
+    app.setApplicationVersion("0.4.0");
 
     const QStringList args = app.arguments();
     QTextStream out(stdout);
@@ -447,6 +488,7 @@ int runCli(int argc, char *argv[]) {
 
     int minLen = 4;
     QString filterText;
+    bool hexFlag = false;
     QString hexAddr;
     uint64_t hexLen = 256;
 
@@ -511,11 +553,16 @@ int runCli(int argc, char *argv[]) {
                 err << "Option --hex requires an offset or virtual address.\n";
                 return 2;
             }
+            hexFlag = true;
             hexAddr = args.at(++i);
             if (i + 1 < args.size() && !args.at(i + 1).startsWith('-')) {
                 bool okLen = false;
                 const uint64_t parsedLen = args.at(i + 1).toULongLong(&okLen, 0);
-                if (okLen && parsedLen > 0) {
+                if (okLen) {
+                    if (parsedLen == 0) {
+                        err << "Length for --hex must be greater than zero.\n";
+                        return 2;
+                    }
                     hexLen = parsedLen;
                     ++i;
                 }
@@ -546,17 +593,23 @@ int runCli(int argc, char *argv[]) {
     QString mode = "inspect";
     QString target;
     if (!positional.isEmpty()) {
+        int used = 1;
         const QString first = positional.first();
         const bool hasExplicitMode = jsonFlag || allFlag || explicitSections || explicitSymbols
-                                  || explicitStrings || !hexAddr.isEmpty();
+                                  || explicitStrings || hexFlag;
         // With a mode flag a lone "strings" is a file of that name, but
         // "symbols --json ./target" still names a subcommand and a file.
         if (!firstPositionalAfterEndOfOptions && (!hasExplicitMode || positional.size() > 1)
             && (first == "inspect" || first == "sections" || first == "symbols" || first == "strings")) {
             mode = first;
             target = positional.value(1);
+            used = 2;
         } else {
             target = first;
+        }
+        if (positional.size() > used) {
+            err << "Unexpected argument: " << terminalSafe(positional.at(used)) << " (one file at a time).\n";
+            return 2;
         }
     }
 
@@ -583,15 +636,20 @@ int runCli(int argc, char *argv[]) {
 
     const bool largeOutput = jsonFlag || allFlag || explicitSections || explicitSymbols || explicitStrings
                           || mode == "sections" || mode == "symbols" || mode == "strings"
-                          || (!hexAddr.isEmpty() && hexLen > 512);
+                          || (hexFlag && hexLen > 512);
     const bool usePager = isTty && !noPager && (forcePager || largeOutput);
 
     QString buffer;
     QTextStream bufOut(&buffer);
 
     if (jsonFlag) {
-        bufOut << terminalSafeJson(QString::fromUtf8(QJsonDocument(backend.toJsonObject()).toJson(QJsonDocument::Indented)));
-    } else if (!hexAddr.isEmpty()) {
+        QJsonObject root = backend.toJsonObject();
+        if (allFlag || explicitSymbols || mode == "symbols")
+            root.insert("symbols", symbolsToJson(backend.parsed(), filterText));
+        if (allFlag || explicitStrings || mode == "strings")
+            root.insert("strings", stringsToJson(backend.parsed(), filterText));
+        bufOut << terminalSafeJson(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented)));
+    } else if (hexFlag) {
         QString hexErr;
         if (!printHexDump(bufOut, backend, hexAddr, hexLen, color, &hexErr)) {
             err << terminalSafe(hexErr) << "\n";
@@ -615,11 +673,15 @@ int runCli(int argc, char *argv[]) {
     }
     bufOut.flush();
 
-    if (usePager) {
-        if (writeThroughPager(buffer.toUtf8()))
-            return 0;
+    const QByteArray bytes = buffer.toUtf8();
+    if (usePager && writeThroughPager(bytes))
+        return 0;
+    // QTextStream would swallow a full disk; a script must be able to tell.
+    if (std::fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stdout) != static_cast<size_t>(bytes.size())
+        || std::fflush(stdout) != 0) {
+        err << "Could not write the output: " << std::strerror(errno) << "\n";
+        return 1;
     }
-    out << buffer;
     return 0;
 }
 
@@ -652,7 +714,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("binview");
-    app.setApplicationVersion("0.3.2");
+    app.setApplicationVersion("0.4.0");
 
     app.setDesktopFileName("binview");
     app.setWindowIcon(QIcon::fromTheme("binview"));
@@ -677,6 +739,15 @@ int main(int argc, char *argv[]) {
             }
             if (a == "--gui" || (i == 1 && a == "open"))
                 continue;
+            if (a == "-f" || a == "--filter" || a == "--min" || a == "--hex") {
+                ++i; // its value is not the file to open
+                bool isLength = false;
+                if (a == "--hex" && i + 1 < args.size())
+                    args.at(i + 1).toULongLong(&isLength, 0);
+                if (isLength)
+                    ++i;
+                continue;
+            }
             if (a.startsWith('-') && a != "-")
                 continue;
         }

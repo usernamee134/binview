@@ -298,13 +298,13 @@ void Backend::unmapFile() {
 }
 
 bool Backend::openFile(const QString &path) {
-    const QString cleaned = path.trimmed();
-    if (cleaned.isEmpty())
+    // Not trimmed: "a.out " is a valid name, and a different file from "a.out".
+    if (path.isEmpty())
         return false;
 
-    QFileInfo info(cleaned);
+    QFileInfo info(path);
     if (!info.exists() || !info.isFile()) {
-        setError(tr("File not found: %1").arg(cleaned));
+        setError(tr("File not found: %1").arg(path));
         return false;
     }
 
@@ -748,8 +748,9 @@ void Backend::setMinStringLength(int len) {
     m_minStringLength = clamped;
     if (const uint8_t *ptr = rawData(); ptr && m_mappedSize > 0) {
         m_parsed.strings = BinaryParser::extractStrings(ptr, m_mappedSize, m_parsed, m_minStringLength);
-        emit binaryChanged();
     }
+    // Not binaryChanged: the file is the same, and the views answer that signal
+    // by dropping the hex selection.
     rebuildFilteredStrings();
 }
 

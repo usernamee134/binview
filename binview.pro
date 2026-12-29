@@ -4,7 +4,11 @@ CONFIG += c++17 release
 TARGET = binview
 TEMPLATE = app
 
-QMAKE_CXXFLAGS += -fstack-protector-strong -fcf-protection=full -D_FORTIFY_SOURCE=3
+QMAKE_CXXFLAGS += -fstack-protector-strong -D_FORTIFY_SOURCE=3
+# Control-flow protection is spelled per architecture, and GCC rejects the
+# option of the other one.
+contains(QT_ARCH, x86_64|i386): QMAKE_CXXFLAGS += -fcf-protection=full
+contains(QT_ARCH, arm64): QMAKE_CXXFLAGS += -mbranch-protection=standard
 QMAKE_LFLAGS += -Wl,-z,relro,-z,now
 
 HEADERS += \
@@ -12,6 +16,7 @@ HEADERS += \
     src/backend.h \
     src/filepicker.h \
     src/offlinenetwork.h \
+    src/ordinalnames.h \
     src/portalfilepicker.h \
     src/terminaltext.h \
     src/theme.h \

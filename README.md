@@ -8,7 +8,7 @@ No shelling out to `file`, `readelf`, or `checksec`: `binview` reads the target 
 
 ## Features
 
-- **Native Binary Parsing**: Parses ELF32/ELF64 (LE/BE), PE32/PE32+ (`.exe`/`.dll`), Mach-O (32/64-bit and universal), and raw binaries natively in C++ with strict bounds checking. Extracts GNU Build ID, ABI tag, x86-64 ISA level, PE compile timestamp, and PE **imphash**.
+- **Native Binary Parsing**: Parses ELF32/ELF64 (LE/BE), PE32/PE32+ (`.exe`/`.dll`), Mach-O (32/64-bit and universal), and raw binaries natively in C++ with strict bounds checking. Extracts GNU Build ID, ABI tag, x86-64 ISA level, PE compile timestamp, and PE **imphash** (compatible with pefile, including imports by ordinal).
 - **Toolchain & Packer Identification**: Reports what produced the file as `Toolchain` — **Go** with its version from `.go.buildinfo`, **Rust** with its version, **UPX** (flagged as a triage finding, since a packed file's sections and symbols describe the stub and not the program), **PyInstaller**, `.NET/CLR`, and the GCC / Clang / rustc banners in `.comment`. A verdict resting only on supporting signals is labelled `(likely)`. Every signature is read from already-parsed names or from a fixed-size window, never from a pass over the file.
 - **First-Principles Security Hardening Audit**: Computes `PIE`, `NX`, `RELRO` (Full/Partial/None), `Stack Canary`, `FORTIFY`, **Intel CET (`IBT` + `SHSTK`)**, **ARM64 (`BTI` + `PAC`)**, `TEXTREL`, `RPATH/RUNPATH` for ELF; `ASLR`, `HighEntropyVA`, `DEP/NX`, `CFG`, `CET: SHSTK`, `NoSEH`, `Authenticode`, `.NET/CLR` for PE; and `PIE` / `NX Stack` / `NX Heap` for Mach-O.
 - **Shannon Entropy & Section Map**: Calculates overall and per-section entropy, renders a 128-bucket entropy graph with a `7.2` packed/encrypted threshold line, and provides a clickable proportional section map.
@@ -41,6 +41,7 @@ binview ./chall --all                  # Full symbols + strings in pager (less -
 binview ./chall --strings --filter http # Filtered strings in pager
 binview ./chall --hex 0x1000 128       # Hex + ASCII dump from VA or offset
 binview ./chall --json                 # JSON report in pager (pipes raw automatically)
+binview ./chall --json --symbols       # JSON report with the symbol list
 binview ./chall --json -P              # Force JSON straight to terminal stdout
 binview --gui ./chall                  # Force Qt Quick GUI window from terminal
 ```

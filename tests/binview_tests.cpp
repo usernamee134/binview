@@ -80,20 +80,21 @@ private slots:
         QCOMPARE(backend.hexModel()->formatSlice(0, 4, "python"), QString("b\"\\x7f\\x45\\x4c\\x46\""));
         QVERIFY(backend.hexModel()->formatSlice(0, 4, "c").contains("0x7f, 0x45, 0x4c, 0x46"));
 
-        // Verify Intel CET (IBT + SHSTK), Build ID, ABI tag, and PIE Image Base on /usr/bin/ls.
+        // Verify the branch protection rows, Build ID, ABI tag, and PIE Image Base on /usr/bin/ls.
         if (QFile::exists("/usr/bin/ls")) {
             Backend lsBackend(nullptr, dir.filePath("ls-recent.json"));
             QVERIFY(lsBackend.openFile("/usr/bin/ls"));
             QCOMPARE(lsBackend.parsed().imageBase, static_cast<uint64_t>(0));
             QVERIFY(!lsBackend.parsed().buildId.isEmpty());
             QVERIFY(lsBackend.parsed().abiTag.startsWith("Linux"));
-            bool sawIbt = false, sawShstk = false;
-            for (const auto &m : lsBackend.parsed().mitigations) {
-                if (m.name == "CET: IBT") sawIbt = true;
-                if (m.name == "CET: SHSTK") sawShstk = true;
-            }
-            QVERIFY(sawIbt);
-            QVERIFY(sawShstk);
+            QStringList expected;
+            if (lsBackend.parsed().architecture.startsWith("x86-64"))
+                expected = {"CET: IBT", "CET: SHSTK"};
+            else if (lsBackend.parsed().architecture.startsWith("ARM64"))
+                expected = {"ARM64 BTI", "ARM64 PAC"};
+            for (const auto &m : lsBackend.parsed().mitigations)
+                expected.removeAll(m.name);
+            QVERIFY2(expected.isEmpty(), qPrintable(expected.join(", ")));
         }
 
         // Verify C++ symbol demangling.
@@ -616,8 +617,13 @@ private slots:
         if (QFile::exists("/usr/bin/ls")) {
             QFile f("/usr/bin/ls");
             QVERIFY(f.open(QIODevice::ReadOnly));
-            const QString tc = toolchainOf(f.readAll(), "/usr/bin/ls");
-            QVERIFY2(tc.startsWith("GCC ") || tc.startsWith("Clang "), qPrintable(tc));
+            const QByteArray bytes = f.readAll();
+            const QString tc = toolchainOf(bytes, "/usr/bin/ls");
+            // Debian strips .comment, which leaves nothing to name a compiler by.
+            if (bytes.contains(".comment"))
+                QVERIFY2(tc.startsWith("GCC ") || tc.startsWith("Clang "), qPrintable(tc));
+            else
+                QVERIFY2(tc.isEmpty(), qPrintable(tc));
             QVERIFY(!tc.contains("Rust"));
             QVERIFY(!tc.contains("Go"));
             QVERIFY(!tc.contains("UPX"));
@@ -1891,6 +1897,81 @@ private slots:
         const ParsedBinary capped = build(4097);
         QVERIFY(capped.imphash.isEmpty());
         QVERIFY(truncated(capped));
+    }
+
+    void resolvesKnownImportOrdinalsForImphash() {
+        QByteArray pe = buildSyntheticPe64();
+        std::memcpy(pe.data() + 0x460, "WS2_32.dll\0\0\0", 13);
+        putU64(pe, 0x440, (1ULL << 63) | 115);
+        putU64(pe, 0x448, (1ULL << 63) | 3);
+        putU64(pe, 0x450, (1ULL << 63) | 9999);
+        const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(pe.constData()), pe.size());
+        const QByteArray expected = QCryptographicHash::hash("ws2_32.wsastartup,ws2_32.closesocket,ws2_32.ord9999",
+                                                             QCryptographicHash::Md5).toHex();
+        QCOMPARE(p.imphash, QString::fromLatin1(expected));
+        QCOMPARE(p.symbols.at(0).name, QString("WSAStartup (#115)"));
+        QCOMPARE(p.symbols.at(2).name, QString("Ordinal #9999"));
+    }
+
+    void listsPeExportsWithoutNames() {
+        QByteArray pe = buildSyntheticPe64();
+        putU32(pe, 0x500 + 16, 10);     // Base
+        putU32(pe, 0x500 + 20, 4);      // NumberOfFunctions
+        putU32(pe, 0x500 + 28, 0x2160); // AddressOfFunctions, file 0x560
+        putU32(pe, 0x560, 0x1010);      // named HelloExport
+        putU32(pe, 0x564, 0x1020);
+        putU32(pe, 0x568, 0);           // gap
+        putU32(pe, 0x56c, 0x1030);
+        auto exports = [](const QByteArray &d) {
+            QStringList out;
+            const ParsedBinary p = BinaryParser::parseMemory(reinterpret_cast<const uint8_t *>(d.constData()), d.size());
+            for (const auto &s : p.symbols)
+                if (s.kind == "Export")
+                    out << QString("%1@%2").arg(s.rawName).arg(s.address - p.imageBase, 0, 16);
+            return out;
+        };
+        QCOMPARE(exports(pe), QStringList({"HelloExport@1010", "ord11@1020", "ord13@1030"}));
+        putU32(pe, 0x500 + 24, 0); // no names at all
+        putU32(pe, 0x500 + 32, 0);
+        putU32(pe, 0x500 + 36, 0);
+        QCOMPARE(exports(pe), QStringList({"ord10@1010", "ord11@1020", "ord13@1030"}));
+    }
+
+    void catalogsCoverEverySourceString() {
+        const QString srcDir = QFINDTESTDATA("../src");
+        static const QRegularExpression call("\\b(?:qsTr|tr)\\(\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+        QSet<QString> keys;
+        for (const QString &name : QDir(srcDir).entryList({"*.qml", "*.cpp"})) {
+            QFile f(srcDir + "/" + name);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            auto it = call.globalMatch(QString::fromUtf8(f.readAll()));
+            while (it.hasNext())
+                keys.insert(it.next().captured(1).replace("\\\"", "\""));
+        }
+        QVERIFY(keys.size() > 80);
+        for (const QString &lang : {QString("ru"), QString("da")}) {
+            QFile f(srcDir + "/i18n/" + lang + ".json");
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QJsonObject catalog = QJsonDocument::fromJson(f.readAll()).object();
+            for (const QString &key : keys) {
+                QVERIFY2(catalog.contains(key), qPrintable(lang + ": " + key));
+                for (const char *arg : {"%1", "%2", "%3"})
+                    QCOMPARE(catalog.value(key).toString().contains(arg), key.contains(arg));
+            }
+        }
+    }
+
+    void openFileKeepsSpacesInTheName() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        for (const QString &name : {QString("a"), QString("a ")}) {
+            QFile f(dir.filePath(name));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(name.size() * 100, 'x'));
+        }
+        Backend backend(nullptr, dir.filePath("recent.json"));
+        QVERIFY(backend.openFile(dir.filePath("a ")));
+        QCOMPARE(backend.rawSize(), static_cast<size_t>(200));
     }
 
     void stripsSymbolVersionsFromSymtabNames() {

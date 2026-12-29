@@ -318,7 +318,7 @@ ApplicationWindow {
                         textFormat: Text.PlainText
                         Layout.alignment: Qt.AlignHCenter
                         Layout.maximumWidth: 520
-                        text: qsTr("Supports ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O, and raw binaries natively via mmap")
+                        text: qsTr("Supports ELF32/64, PE32/PE32+ (.exe/.dll), Mach-O, and raw binaries natively")
                         font.pixelSize: 13
                         color: "#8e8ea0"
                         wrapMode: Text.WordWrap
